@@ -1,0 +1,14 @@
+[package]
+name = "depixy-data"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+image = { workspace = true }
+rayon = { workspace = true }
+crossbeam-channel = { workspace = true }
+walkdir = { workspace = true }
+rand = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }

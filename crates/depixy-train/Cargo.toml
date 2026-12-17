@@ -1,0 +1,21 @@
+[package]
+name = "depixy-train"
+version.workspace = true
+edition.workspace = true
+default-run = "depixy-train"
+
+[features]
+default = []
+cuda = ["burn/cuda", "depixy-model/cuda"]
+
+[dependencies]
+burn = { workspace = true }
+burn-store = { workspace = true }
+depixy-data = { path = "../depixy-data" }
+depixy-model = { path = "../depixy-model" }
+tensorboard-logger = { path = "../tensorboard-logger" }
+clap = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+chrono = { workspace = true }
+anyhow = { workspace = true }
