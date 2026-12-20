@@ -1,0 +1,53 @@
+use std::f64::consts::PI;
+
+use burn::Tensor;
+
+pub fn wrap_torus<const D: usize>(angles: Tensor<D>) -> Tensor<D> {
+    (angles + PI) % (2.0 * PI) - PI
+}
+
+pub fn angular_difference<const D: usize>(left: Tensor<D>, right: Tensor<D>) -> Tensor<D> {
+    wrap_torus(left - right)
+}
+
+pub fn interpolate_torus<const D: usize>(left: Tensor<D>, right: Tensor<D>, t: f64) -> Tensor<D> {
+    wrap_torus(left + t * angular_difference(left, right))
+}
+
+#[inline(always)]
+pub fn target_velocity<const D: usize>(left: Tensor<D>, right: Tensor<D>) -> Tensor<D> {
+    angular_difference(left, right)
+}
+
+pub enum AminoAcid {
+    Ala = 0,
+    Arg = 1,
+    Asn = 2,
+    Asp = 3,
+    Cys = 4,
+    Gln = 5,
+    Glu = 6,
+    Gly = 7,
+    His = 8,
+    Ile = 9,
+    Leu = 10,
+    Lys = 11,
+    Met = 12,
+    Phe = 13,
+    Pro = 14,
+    Ser = 15,
+    Thr = 16,
+    Trp = 17,
+    Tyr = 18,
+    Val = 19,
+    Unknown = 20,
+}
+
+pub const L_N_CA: f32 = 1.458_f32;
+pub const L_CA_C: f32 = 1.525_f32;
+pub const L_C_N: f32 = 1.329_f32;
+
+pub const THETA_N_CA_C: f32 = 111.2_f32.to_radians();
+pub const THETA_CA_C_N: f32 = 116.2_f32.to_radians();
+pub const THETA_C_N_CA: f32 = 121.7_f32.to_radians();
+

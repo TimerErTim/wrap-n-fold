@@ -10,7 +10,6 @@ cuda = ["burn/cuda", "depixy-model/cuda"]
 
 [dependencies]
 burn = { workspace = true }
-burn-store = { workspace = true }
 depixy-data = { path = "../depixy-data" }
 depixy-model = { path = "../depixy-model" }
 tensorboard-logger = { path = "../tensorboard-logger" }

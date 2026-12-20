@@ -1,59 +1,27 @@
+[tools]
+rust = "nightly"
+
 [env]
 TENSORBOARD_LOG_DIR = "{{ config_root }}/out/tensorboard-logs"
-CUDA_PATH = "{{ config_root }}/.cuda-env/cuda_home"
-LD_LIBRARY_PATH = "{{ config_root }}/.cuda-env/nvrtc_lib:/usr/lib/wsl/lib:{{ get_env(name='LD_LIBRARY_PATH', default='') }}"
-
-[tasks."setup:cuda"]
-description = "Provision user-local CUDA NVRTC libraries and headers into .cuda-env/ via uv"
-dir = "{{ config_root }}"
-run = """
-#!/usr/bin/env bash
-set -euo pipefail
-
-CUDA_ENV="{{ config_root }}/.cuda-env"
-PKGS_DIR="$CUDA_ENV/pkgs"
-INCLUDE_DIR="$CUDA_ENV/cuda_home/include"
-NVRTC_LIB_DIR="$CUDA_ENV/nvrtc_lib"
-
-if [[ -f "$INCLUDE_DIR/cuda_fp16.h" && -f "$INCLUDE_DIR/cuda_bf16.h" && -f "$INCLUDE_DIR/crt/mma.h" && -d "$INCLUDE_DIR/cccl/cuda" && -e "$NVRTC_LIB_DIR/libnvrtc.so" ]]; then
-  exit 0
-fi
-
-mkdir -p "$PKGS_DIR" "$INCLUDE_DIR" "$NVRTC_LIB_DIR"
-uv pip install --upgrade --target "$PKGS_DIR" \
-  nvidia-cuda-nvrtc-cu12 \
-  nvidia-cuda-runtime-cu12 \
-  nvidia-cuda-cccl-cu12 \
-  nvidia-cuda-nvcc-cu12
-
-for src in "$PKGS_DIR/nvidia/cuda_runtime/include/"* "$PKGS_DIR/nvidia/cuda_nvrtc/include/"* "$PKGS_DIR/nvidia/cuda_nvcc/include/"*; do
-  [[ -e "$src" ]] || continue
-  base="$(basename "$src")"
-  [[ "$base" == "__init__.py" || "$base" == "__pycache__" ]] && continue
-  if [[ -d "$src" ]]; then
-    rm -rf "$INCLUDE_DIR/$base"
-  fi
-  ln -sfn "$src" "$INCLUDE_DIR/$base"
-done
-
-rm -rf "$INCLUDE_DIR/cccl"
-ln -sfn "$PKGS_DIR/nvidia/cuda_cccl/include" "$INCLUDE_DIR/cccl"
-
-for lib in "$PKGS_DIR/nvidia/cuda_nvrtc/lib/"*.so* "$PKGS_DIR/nvidia/cuda_runtime/lib/"*.so*; do
-  [[ -e "$lib" ]] || continue
-  ln -sfn "$lib" "$NVRTC_LIB_DIR/$(basename "$lib")"
-done
-
-ln -sfn "$NVRTC_LIB_DIR/libnvrtc.so.12" "$NVRTC_LIB_DIR/libnvrtc.so"
-if [[ -e "$NVRTC_LIB_DIR/libcudart.so.12" ]]; then
-  ln -sfn "$NVRTC_LIB_DIR/libcudart.so.12" "$NVRTC_LIB_DIR/libcudart.so"
-fi
-"""
+DATA_DIR = "{{ config_root }}/data"
 
 [tasks."build"]
 description = "Build all workspace crates with CUDA support in release mode"
 dir = "{{ config_root }}"
 run = "cargo build --release --workspace --features depixy-train/cuda"
+
+[tasks."prepare:dataset"]
+description = "Prepare the dataset for training by downloading and extracting"
+dir = "{{ config_root }}"
+outputs = ["{{ env.DATA_DIR }}/cath-dataset-nonredundant-S40/*"]
+run = """
+#!/usr/bin/env bash
+
+mkdir -p {{ env.DATA_DIR }}/cath-dataset-nonredundant-S40 && \
+wget --show-progress -q https://zenodo.org/records/14675997/files/cath-domain-list.txt?download=1 -O {{ env.DATA_DIR }}/cath-dataset-nonredundant-S40/domain-list.txt && \
+wget --show-progress -qO- "https://zenodo.org/records/8388270/files/cath-dataset-nonredundant-S40.pdb.tgz?download=1" | \
+tar -xzf - -C {{ env.DATA_DIR }}/cath-dataset-nonredundant-S40 --strip-components=1
+"""
 
 [tasks."test"]
 description = "Run fast CPU workspace tests in release mode"
@@ -62,7 +30,6 @@ run = "cargo test --release --workspace"
 
 [tasks."test:cuda"]
 description = "Run CUDA integration tests on depixy-model and depixy-train in release mode"
-depends = ["setup:cuda"]
 dir = "{{ config_root }}"
 run = "cargo test --release -p depixy-model -p depixy-train --features cuda -- --test-threads=1"
 
@@ -73,31 +40,26 @@ run = 'cargo run --release -p depixy-train -- prepare-cache "$@"'
 
 [tasks."train"]
 description = "Run CUDA depixelizer training (forwards extra CLI args)"
-depends = ["setup:cuda"]
 dir = "{{ config_root }}"
 run = 'cargo run --release -p depixy-train --features cuda -- train "$@"'
 
 [tasks."train:smoke"]
 description = "Run bounded CUDA training smoke validation"
-depends = ["setup:cuda"]
 dir = "{{ config_root }}"
 run = "cargo run --release -p depixy-train --features cuda -- train --max-steps 120 --warmup-steps 8 --lr 3e-4 --lr-cycle-steps 600 --image-size 192 --val-every 30 --checkpoint-every 40 --tb-image-every 30"
 
 [tasks."train:quality"]
 description = "Run CUDA quality training against out/clip-cache in release mode"
-depends = ["setup:cuda"]
 dir = "{{ config_root }}"
 run = 'cargo run --release -p depixy-train --features cuda -- train --cache-dir out/clip-cache "$@"'
 
 [tasks."train:stage2"]
 description = "Run CUDA Stage 2 fine-tuning (PatchGAN + 320px cache warm-started from Stage 1 best) in release mode"
-depends = ["setup:cuda"]
 dir = "{{ config_root }}"
 run = 'cargo run --release -p depixy-train --features cuda -- train --cache-dir out/clip-cache-320 --init-weights out/checkpoints/quality/model_best.bpk --checkpoint-dir out/checkpoints/stage2 "$@"'
 
 [tasks."uncensor"]
 description = "Uncensor a movie file with a trained DepixyNet checkpoint in release mode"
-depends = ["setup:cuda"]
 dir = "{{ config_root }}"
 raw_args = true
 run = 'cargo run --release -p depixy-train --bin depixy-uncensor --features cuda -- "$@"'
@@ -105,14 +67,18 @@ run = 'cargo run --release -p depixy-train --bin depixy-uncensor --features cuda
 [tasks."run:tensorboard"]
 description = "Run TensorBoard to visualize training metrics and depixelation samples"
 dir = "{{ config_root }}"
-run = 'uvx --from tensorboard tensorboard --bind_all --logdir "{{ env.TENSORBOARD_LOG_DIR }}" "$@"'
+raw = true
+raw_args = true
+run = 'uvx --from tensorboard tensorboard --bind_all --logdir "{{ env.TENSORBOARD_LOG_DIR }}"'
 
 [tasks."fmt:rust"]
 description = "Format all Rust crates"
 dir = "{{ config_root }}"
+raw_args = true
 run = "cargo fmt --all"
 
 [tasks."clippy:rust"]
 description = "Run Clippy lints across all targets in release mode"
 dir = "{{ config_root }}"
+raw_args = true
 run = "cargo clippy --release --workspace --all-targets -- -D warnings"
