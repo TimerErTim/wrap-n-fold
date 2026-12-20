@@ -1,0 +1,25 @@
+[package]
+name = "wrapnfold-train"
+version.workspace = true
+edition.workspace = true
+default-run = "wrapnfold-train"
+
+[features]
+default = ["flex"]
+cuda = ["burn/cuda", "burn/autotune", "burn/fusion"]
+flex = ["burn/flex", "burn/simd", "burn/x86-v4"]
+
+[dependencies]
+burn = { workspace = true, features = ["autodiff", "train"] }
+wrapnfold-dataload = { path = "../wrapnfold-dataload" }
+wrapnfold-model = { path = "../wrapnfold-model" }
+tboard = { workspace = true }
+
+clap = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+chrono = { workspace = true }
+rand = { workspace = true }
+rustc-hash = { workspace = true }
+
+anyhow = { workspace = true }

@@ -11,7 +11,7 @@ pub fn angular_difference<const D: usize>(left: Tensor<D>, right: Tensor<D>) -> 
 }
 
 pub fn interpolate_torus<const D: usize>(left: Tensor<D>, right: Tensor<D>, t: f64) -> Tensor<D> {
-    wrap_torus(left + t * angular_difference(left, right))
+    wrap_torus(left.clone() + t * angular_difference(left, right))
 }
 
 #[inline(always)]
@@ -19,6 +19,7 @@ pub fn target_velocity<const D: usize>(left: Tensor<D>, right: Tensor<D>) -> Ten
     angular_difference(left, right)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum AminoAcid {
     Ala = 0,
     Arg = 1,

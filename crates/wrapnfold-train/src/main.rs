@@ -26,7 +26,7 @@ enum Command {
     PrepareCache(PrepareCacheArgs),
 }
 
-fn default_tb_dir() -> PathBuf {
+fn tb_dir() -> PathBuf {
     std::env::var_os("TENSORBOARD_LOG_DIR")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
@@ -35,16 +35,12 @@ fn default_tb_dir() -> PathBuf {
 
 #[derive(Args, Debug)]
 struct TrainArgs {
-    /// Explicit dataset directory (overrides DEPIXY_DATA_DIR and automatic discovery).
+    /// Explicit dataset directory (overrides DATA_DIR and automatic discovery).
     #[arg(long)]
     data_dir: Option<PathBuf>,
 
-    /// Optional pre-extracted .dpxc clip cache directory (bypasses runtime ffmpeg/NAS streaming).
-    #[arg(long)]
-    cache_dir: Option<PathBuf>,
-
     /// Number of background data loader worker threads.
-    #[arg(long, default_value_t = 8)]
+    #[arg(long, default_value_t = 6)]
     num_workers: usize,
 
     /// Directory for saving/resuming checkpoints.
@@ -259,47 +255,12 @@ struct ValidateArgs {
     disc_lr_ratio: f64,
 }
 
-#[derive(Args, Debug)]
-struct PrepareCacheArgs {
-    /// Explicit dataset directory (overrides DEPIXY_DATA_DIR and automatic discovery).
-    #[arg(long)]
-    data_dir: Option<PathBuf>,
-
-    /// Output directory for cached train/ and val/ .dpxc shards.
-    #[arg(long, default_value = "out/clip-cache")]
-    out_dir: PathBuf,
-
-    /// Number of clean training clips to extract.
-    #[arg(long, default_value_t = 2400)]
-    num_train: usize,
-
-    /// Number of clean validation clips to extract.
-    #[arg(long, default_value_t = 64)]
-    num_val: usize,
-
-    /// Frames per extracted clip.
-    #[arg(long, default_value_t = 5)]
-    seq_len: usize,
-
-    /// Downscale shortest spatial dimension to at most this size (after native mosaic filtering).
-    #[arg(long, default_value_t = 256)]
-    max_side: u32,
-
-    /// Parallel extraction worker threads.
-    #[arg(long, default_value_t = 12)]
-    num_workers: usize,
-
-    /// Deterministic RNG seed.
-    #[arg(long, default_value_t = 42)]
-    seed: u64,
-}
-
 fn main() -> Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
         Command::Train(args) => {
-            let tb_dir = args.tb_dir.unwrap_or_else(default_tb_dir);
+            let tb_dir = args.tb_dir.unwrap_or_else(tb_dir);
             let model_config = DepixyModelConfig::new()
                 .with_base_channels(args.base_channels)
                 .with_num_temporal_blocks(args.num_temporal_blocks);

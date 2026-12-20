@@ -1,22 +1,21 @@
 use std::{f64::consts::PI, ops::Sub};
 
 use burn::{
-    Tensor,
-    tensor::{Device, Distribution, s},
+    Tensor, tensor::{Bool, Device, Distribution, Int, TensorData, s},
 };
 
 use crate::domain::{AminoAcid, L_C_N, L_CA_C, L_N_CA, THETA_C_N_CA, THETA_CA_C_N, THETA_N_CA_C, angular_difference};
 
 /// Torsion angles for an amino acid chain. Measured in radians.
 #[derive(Debug, Clone)]
-pub struct TorsionAngledChain {
+pub struct DihedralAngleChain {
     /// Shape: [B, L, 2 (phi, psi)]
     pub angles: Tensor<3>,
-    /// Averaged window size    
-    pub scale: u32,
+    pub goarsity: Tensor<1, Int>,
+    pub lengths: Vec<usize>,
 }
 
-impl TorsionAngledChain {
+impl DihedralAngleChain {
     pub fn random_uniform(batch_size: usize, chain_length: usize, device: &Device) -> Self {
         Self {
             angles: Tensor::random(
@@ -24,81 +23,118 @@ impl TorsionAngledChain {
                 Distribution::Uniform(-PI, PI),
                 device,
             ),
-            scale: 1,
+            goarsity: Tensor::ones([batch_size], device),
+            lengths: vec![chain_length; batch_size],
         }
+    }
+
+    pub fn from_dihedrals_vec(dihedrals: Vec<Vec<(f32, f32)>>, chain_length: usize, device: &Device) -> Self {
+        let batch_size = dihedrals.len();
+        let lengths = dihedrals.iter().map(|chain| chain.len()).collect::<Vec<_>>();
+        let data = dihedrals.into_iter().flat_map(|chain| {
+            chain.into_iter().chain(std::iter::repeat((0.0, 0.0))).take(chain_length).flat_map(|dihedral| [dihedral.0, dihedral.1])
+        }).collect::<Vec<_>>();
+            
+        let tensor_dihedrals = Tensor::<2>::from_data(data.as_slice(), device).reshape([batch_size, chain_length, 2]);
+        Self { angles: tensor_dihedrals, goarsity: Tensor::ones([batch_size], device), lengths }
     }
 
     pub fn zeroes(batch_size: usize, chain_length: usize, device: &Device) -> Self {
         Self {
             angles: Tensor::zeros([batch_size, chain_length, 2], device),
-            scale: 1,
+            goarsity: Tensor::ones([batch_size], device),
+            lengths: vec![chain_length; batch_size],
         }
     }
 
-    pub fn sincos(self) -> TorsionSincosChain {
+    pub fn sincos(self) -> DihedralSincosChain {
         self.into()
     }
 
-    pub fn downsample(self, window: u32) -> Self {
-        let w = window as usize;
-        let scale = self.scale * window;
+    pub fn downsample(self, goarsity_factors: Tensor<1, Int>) -> Self {
+        let goarsity = self.goarsity * goarsity_factors;
+        unimplemented!();
 
-        // 1. Project angles to unit vectors: each has shape [B, L, 2]
-        let sin = self.angles.clone().sin();
-        let cos = self.angles.cos();
+        // // 1. Project angles to unit vectors: each has shape [B, L, 2]
+        // let sin = self.angles.clone().sin();
+        // let cos = self.angles.cos();
 
-        // 2. Unfold along sequence dim (axis 1) -> shape [B, num_chunks, 2, w]
-        //    Then average across the window axis (-1 / axis 3) -> shape [B, num_chunks, 2, 1]
-        let mean_sin = sin.unfold::<4, _>(1, w, w).mean_dim(3).squeeze_dim::<3>(3);
-        let mean_cos = cos.unfold::<4, _>(1, w, w).mean_dim(3).squeeze_dim::<3>(3);
+        // // 2. Unfold along sequence dim (axis 1) -> shape [B, num_chunks, 2, w]
+        // //    Then average across the window axis (-1 / axis 3) -> shape [B, num_chunks, 2, 1]
+        // let mean_sin = sin.unfold::<4, _>(1, w, w).mean_dim(3).squeeze_dim::<3>(3);
+        // let mean_cos = cos.unfold::<4, _>(1, w, w).mean_dim(3).squeeze_dim::<3>(3);
 
-        // 3. Convert averaged unit vectors back to radians via atan2(y=sin, x=cos)
-        let angles = mean_sin.atan2(mean_cos);
+        // // 3. Convert averaged unit vectors back to radians via atan2(y=sin, x=cos)
+        // let angles = mean_sin.atan2(mean_cos);
 
-        Self { angles, scale }
+        // Self { angles, goarsity, lengths: self.lengths }
     }
 
     pub fn upsample(self, scale: u32) -> Self {
+        return unimplemented!();
+        // Self {
+        //     angles: self.angles.repeat_dim(-2, scale as usize),
+        //     scale: self.scale / scale,
+        // }
+    }
+
+    pub fn to_device(self, device: &Device) -> Self {
         Self {
-            angles: self.angles.repeat_dim(-2, scale as usize),
-            scale: self.scale / scale,
+            angles: self.angles.to_device(device),
+            goarsity: self.goarsity.to_device(device),
+            lengths: self.lengths.clone(),
         }
     }
 }
 
-impl Sub<TorsionAngledChain> for TorsionAngledChain {
+impl Sub<DihedralAngleChain> for DihedralAngleChain {
     type Output = Tensor<3>;
-    fn sub(self, other: TorsionAngledChain) -> Self::Output {
+    fn sub(self, other: DihedralAngleChain) -> Self::Output {
         assert_eq!(self.angles.dims(), other.angles.dims());
         angular_difference(self.angles, other.angles)
     }
 }
 
-impl Sub<&TorsionAngledChain> for &TorsionAngledChain {
+impl Sub<&DihedralAngleChain> for &DihedralAngleChain {
     type Output = Tensor<3>;
-    fn sub(self, other: &TorsionAngledChain) -> Self::Output {
+    fn sub(self, other: &DihedralAngleChain) -> Self::Output {
         assert_eq!(self.angles.dims(), other.angles.dims());
         angular_difference(self.angles.clone(), other.angles.clone())
     }
 }
 
 /// Torsion vectors for an amino acid chain. Measured as coordinates on the unit circle.
-pub struct TorsionSincosChain {
+#[derive(Debug, Clone)]
+pub struct DihedralSincosChain {
     /// Shape: [B, L, 4 (sin(phi), cos(phi), sin(psi), cos(psi))]
     pub vectors: Tensor<3>,
+    pub goarsity: Tensor<1, Int>,
+    pub lengths: Tensor<1, Int>,
 }
 
-impl From<TorsionAngledChain> for TorsionSincosChain {
-    fn from(chain: TorsionAngledChain) -> Self {
-        let angles = chain.angles;
-        let [b, l, _] = angles.dims();
-        let sin = angles.clone().sin(); // [L, 2]
-        let cos = angles.cos(); // [L, 2]
+impl From<DihedralAngleChain> for DihedralSincosChain {
+    fn from(chain: DihedralAngleChain) -> Self {
+        unimplemented!();
+        // let angles = chain.angles;
+        // let [b, l, _] = angles.dims();
+        // let sin = angles.clone().sin(); // [L, 2]
+        // let cos = angles.cos(); // [L, 2]
 
-        // Stack along a new trailing axis -> [B, L, 2, 2], then flatten last two dims -> [B, L, 4]
-        let vectors = Tensor::stack::<4>(vec![sin, cos], 3).reshape([b, l, 4]);
+        // // Stack along a new trailing axis -> [B, L, 2, 2], then flatten last two dims -> [B, L, 4]
+        // let vectors = Tensor::stack::<4>(vec![sin, cos], 3).reshape([b, l, 4]);
 
-        Self { vectors }
+        // Self { vectors, goarsity: chain.goarsity, lengths: chain.lengths }
+    }
+    
+}
+
+impl DihedralSincosChain {
+    pub fn to_device(self, device: &Device) -> Self {
+        Self {
+            vectors: self.vectors.to_device(device),
+            goarsity: self.goarsity.to_device(device),
+            lengths: self.lengths.to_device(device),
+        }
     }
 }
 
@@ -107,41 +143,58 @@ impl From<TorsionAngledChain> for TorsionSincosChain {
 pub struct AminoAcidDistribution {
     /// Shape: [B, L, 19]
     pub probabilities: Tensor<3>,
-    /// Averaged window size
-    pub scale: u32,
+    pub goarsity: Tensor<1, Int>,
+    pub lengths: Tensor<1, Int>,
 }
 
 impl AminoAcidDistribution {
     // Requires that all chains have the same length
-    pub fn from_vec(amino_acids: Vec<Vec<AminoAcid>>, device: &Device) -> Self {
+    pub fn from_vec(amino_acids: Vec<Vec<AminoAcid>>, chain_length: usize, device: &Device) -> Self {
         let batch_size = amino_acids.len();
-        let chain_length = amino_acids[0].len();
-        let data = amino_acids.into_iter().flat_map(|chain| chain.into_iter().map(|acid| acid as u8)).collect::<Vec<_>>();
+        let data = amino_acids.into_iter().flat_map(|chain| chain.into_iter().chain(std::iter::repeat(AminoAcid::Unknown)).take(chain_length).map(|acid| acid as u8)).collect::<Vec<_>>();
         let tensor_acids = Tensor::<2>::from_data(data.as_slice(), device).reshape([batch_size, chain_length, 1]);
         let probabilities = Tensor::one_hot(tensor_acids, 20);
         let probabilities = probabilities.slice(s![.., .., ..20]);
 
         Self {
             probabilities,
-            scale: 1,
+            goarsity: Tensor::ones([batch_size], device),
+            lengths: Tensor::full([batch_size], chain_length as i64, device),
         }
     }
 
-    pub fn downsample(self, window: u32) -> Self {
-        if window <= 1 {
-            return self;
-        }
-
-        let scale = self.scale * window;
-        let probabilities = self
-            .probabilities
-            .unfold::<4, _>(-2, window as usize, window as usize) // [B, W = L/k, 19, k]
-            .mean_dim(-1)
-            .squeeze(); // [B, W, 19]
+    pub fn to_device(self, device: &Device) -> Self {
         Self {
-            probabilities,
-            scale,
+            probabilities: self.probabilities.to_device(device),
+            goarsity: self.goarsity.to_device(device),
+            lengths: self.lengths.to_device(device),
         }
+    }
+
+    pub fn batch_size(&self) -> usize {
+        self.probabilities.dims()[0]
+    }
+
+    pub fn chain_length(&self) -> usize {
+        self.probabilities.dims()[1]
+    }
+
+    pub fn downsample(self, window: u32) -> Self {
+        return unimplemented!();
+        // if window <= 1 {
+        //     return self;
+        // }
+
+        // let goarsity = self.goarsity * window;
+        // let probabilities = self
+        //     .probabilities
+        //     .unfold::<4, _>(-2, window as usize, window as usize) // [B, W = L/k, 19, k]
+        //     .mean_dim(-1)
+        //     .squeeze(); // [B, W, 19]
+        // Self {
+        //     probabilities,
+        //     goarsity,
+        // }
     }
 }
 
@@ -151,7 +204,14 @@ pub struct ChainBackboneCoordinates {
 }
 
 impl ChainBackboneCoordinates {
-    pub fn from_torsion_angled_chain(chain: TorsionAngledChain) -> Self {
+    pub fn from_xyz_vec(coordinates: Vec<Vec<(f32, f32, f32)>>, chain_length: usize, device: &Device) -> Self {
+        let batch_size = coordinates.len();
+        let data = coordinates.into_iter().flat_map(|chain| chain.into_iter().chain(std::iter::repeat((0.0, 0.0, 0.0))).take(chain_length).flat_map(|coord| [coord.0, coord.1, coord.2])).collect::<Vec<_>>();
+        let tensor_coordinates = Tensor::<2>::from_data(data.as_slice(), device).reshape([batch_size, chain_length, 3]);
+        Self { coordinates: tensor_coordinates }
+    }
+
+    pub fn from_torsion_angled_chain(chain: DihedralAngleChain) -> Self {
         let [batch_size, num_res, _] = chain.angles.dims();
         let num_atoms = num_res * 3;
         let device = chain.angles.device();
@@ -274,6 +334,7 @@ impl ChainBackboneCoordinates {
     }
 }
 
+#[derive(Debug, Clone)]
 pub struct ChainBackboneDistances {
     /// Shape: [B, L * 3, L * 3]
     pub distances: Tensor<3>,
@@ -297,4 +358,29 @@ impl From<ChainBackboneCoordinates> for ChainBackboneDistances {
         let distances = sq_dist.clamp_min(1e-12);
         Self { distances }
     }
+}
+
+impl ChainBackboneDistances {
+    pub fn to_device(self, device: &Device) -> Self {
+        Self {
+            distances: self.distances.to_device(device),
+        }
+    }
+}
+
+/// Returns a `[B, max_len]` boolean mask where `true` = valid residue, `false` = padding.
+pub fn lengths_to_mask(lengths: &[usize], max_len: usize, device: &Device) -> Tensor<2, Bool> {
+    let batch_size = lengths.len();
+
+    // [1, max_len]: [[0, 1, 2, ..., max_len - 1]]
+    let positions = Tensor::<1, Int>::arange(0..max_len as i64, device)
+        .unsqueeze_dim::<2>(0);
+
+    // [B, 1]: [[len_0], [len_1], ...]
+    let lens_i64: Vec<i64> = lengths.iter().map(|&l| l as i64).collect();
+    let lens = Tensor::<1, Int>::from_data(TensorData::new(lens_i64, [batch_size]), device)
+        .unsqueeze_dim::<2>(1);
+
+    // Broadcast [1, max_len] < [B, 1] -> [B, max_len] Bool
+    positions.lower(lens)
 }

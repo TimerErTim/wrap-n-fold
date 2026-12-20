@@ -1,9 +1,9 @@
 use burn::{nn::loss::HuberLossConfig, tensor::Tensor};
 use serde::{Deserialize, Serialize};
 
-use crate::proteinchains::{ChainBackboneCoordinates, TorsionAngledChain};
+use crate::proteinchains::{ChainBackboneCoordinates, ChainBackboneDistances, DihedralAngleChain};
 
-
+/// Losses shaped [B]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LossMetrics {
     pub geodesic_loss: Tensor<1>,
@@ -24,9 +24,9 @@ pub struct LossConfig {
     pub distogram_distance_clamp: f32,
 }
 
-pub fn compute_loss(prediction: &TorsionAngledChain, target: &TorsionAngledChain, cfg: &LossConfig) -> LossMetrics {
-    let geodesic_loss = compute_geodesic_loss(prediction, target, cfg);
-    let distogram_loss = compute_distogram_loss(prediction, target, cfg);
+pub fn compute_loss(prediction: &DihedralAngleChain, target_angles: &DihedralAngleChain, target_selfdistances: &ChainBackboneDistances, cfg: &LossConfig) -> LossMetrics {
+    let geodesic_loss = compute_geodesic_loss(prediction, target_angles, cfg);
+    let distogram_loss = compute_distogram_loss(prediction, target_selfdistances, cfg);
     let total_loss = geodesic_loss.clone() + cfg.distogram_lambda * distogram_loss.clone();
     LossMetrics {
         geodesic_loss,
@@ -35,7 +35,7 @@ pub fn compute_loss(prediction: &TorsionAngledChain, target: &TorsionAngledChain
     }
 }
 
-pub fn compute_geodesic_loss(prediction: &TorsionAngledChain, target: &TorsionAngledChain, cfg: &LossConfig) -> Tensor<1> {
+pub fn compute_geodesic_loss(prediction: &DihedralAngleChain, target: &DihedralAngleChain, cfg: &LossConfig) -> Tensor<1> {
     let n = prediction.angles.dims()[1];
     let i = Tensor::arange(1..(n as i64 + 1), &prediction.angles.device());
     let n_minus_i = i.clone().neg().add_scalar(n as i64);
@@ -44,7 +44,7 @@ pub fn compute_geodesic_loss(prediction: &TorsionAngledChain, target: &TorsionAn
     weighted_geodesic_loss(prediction, target, weights.unsqueeze_dim(0), cfg)
 }
 
-pub fn weighted_geodesic_loss(prediction: &TorsionAngledChain, target: &TorsionAngledChain, weights: Tensor<2>, cfg: &LossConfig) -> Tensor<1> {
+pub fn weighted_geodesic_loss(prediction: &DihedralAngleChain, target: &DihedralAngleChain, weights: Tensor<2>, cfg: &LossConfig) -> Tensor<1> {
     let angular_difference = prediction - target;
     angular_difference.abs().powf_scalar(cfg.geodesic_p)  // [B, L - 1, 2]
       .sum_dim(-1)  // [B, L - 1, 1]
@@ -54,10 +54,9 @@ pub fn weighted_geodesic_loss(prediction: &TorsionAngledChain, target: &TorsionA
       .squeeze_dim(-1) // [B]
 }
 
-pub fn compute_distogram_loss(prediction: &TorsionAngledChain, target: &TorsionAngledChain, cfg: &LossConfig) -> Tensor<1> {
+pub fn compute_distogram_loss(prediction: &DihedralAngleChain, d_target: &ChainBackboneDistances, cfg: &LossConfig) -> Tensor<1> {
     let d_pred = ChainBackboneCoordinates::from_torsion_angled_chain(prediction.clone()).squared_pairwise_distances();
-    let d_target = ChainBackboneCoordinates::from_torsion_angled_chain(target.clone()).squared_pairwise_distances();
     let huber_loss = HuberLossConfig::new(cfg.distogram_huber_delta).init();
-    huber_loss.forward_residuals((d_target.distances - d_pred.distances).clamp_max(cfg.distogram_distance_clamp))
+    huber_loss.forward_residuals((d_target.distances.clone() - d_pred.distances).clamp_max(cfg.distogram_distance_clamp))
       .mean_dims(&[-1, -2]).squeeze_dims(&[-1, -2])
 }
