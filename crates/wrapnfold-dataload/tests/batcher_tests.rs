@@ -39,20 +39,52 @@ fn make_structure(len: usize) -> LoadedStructure {
 }
 
 #[test]
-fn train_batcher_handles_variable_lengths_and_aligns_to_coarsity() {
+fn train_batcher_uses_variable_batch_length_and_per_sample_coarsity() {
     let dev = Device::flex();
-    let batcher = TrainBatcher::new(7, 20); // rounds up to 32 (multiple of 16)
+    let max_chain_length = 20;
+    let batcher = TrainBatcher::new(7, max_chain_length, 0.0);
     let items = vec![make_structure(10), make_structure(45)];
     let batch = batcher.batch(items, &dev);
 
     assert_eq!(batch.batch_size, 2);
-    assert_eq!(batch.chain_length, 32);
-    assert_eq!(batch.x_t.vectors.dims(), [2, 32, 4]);
-    assert_eq!(batch.x_k_pred.vectors.dims(), [2, 32, 4]);
-    assert_eq!(batch.x_angles.angles.dims(), [2, 32, 2]);
-    assert_eq!(batch.x_selfdistances.distances.dims(), [2, 96, 96]);
-    assert_eq!(batch.aa_distr.probabilities.dims(), [2, 32, 20]);
-    assert_eq!(batch.length_mask.dims(), [2, 32]);
+    let k_vals: Vec<f32> = batch.k.to_data().try_to_vec().unwrap();
+    let expected_len = [10usize, 20usize]
+        .iter()
+        .zip(k_vals.iter())
+        .map(|(&len, &k)| len.div_ceil(k as usize))
+        .max()
+        .unwrap();
+
+    assert_eq!(batch.chain_length, expected_len);
+    assert!(batch.chain_length <= max_chain_length);
+    assert_eq!(batch.x_t.vectors.dims(), [2, expected_len, 4]);
+    assert_eq!(batch.x_k_pred.vectors.dims(), [2, expected_len, 4]);
+    assert_eq!(batch.x_angles.angles.dims(), [2, expected_len, 2]);
+    assert_eq!(
+        batch.x_selfdistances.distances.dims(),
+        [2, expected_len * 3, expected_len * 3]
+    );
+    assert_eq!(batch.aa_distr.probabilities.dims(), [2, expected_len, 20]);
+    assert_eq!(batch.length_mask.dims(), [2, expected_len]);
     assert_eq!(batch.t.dims(), [2]);
     assert_eq!(batch.k.dims(), [2]);
+}
+
+#[test]
+fn train_batcher_applies_cfg_dropout_deterministically() {
+    let dev = Device::flex();
+    let batcher = TrainBatcher::new(42, 32, 1.0);
+    let batch = batcher.batch(vec![make_structure(16)], &dev);
+    let probs: Vec<f32> = batch.aa_distr.probabilities.to_data().try_to_vec().unwrap();
+    assert!(probs.iter().all(|&p| p == 0.0));
+}
+
+#[test]
+fn amino_acid_from_three_letter_is_case_insensitive() {
+    assert_eq!(AminoAcid::from_three_letter("ALA"), AminoAcid::Ala);
+    assert_eq!(AminoAcid::from_three_letter("ala"), AminoAcid::Ala);
+    assert_eq!(AminoAcid::from_three_letter("Gly"), AminoAcid::Gly);
+    assert_eq!(AminoAcid::from_three_letter("pRo"), AminoAcid::Pro);
+    assert_eq!(AminoAcid::from_three_letter("XYZ"), AminoAcid::Unknown);
+    assert_eq!(AminoAcid::from_three_letter("AL"), AminoAcid::Unknown);
 }

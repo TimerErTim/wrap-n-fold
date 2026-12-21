@@ -12,9 +12,9 @@ dir = "{{ config_root }}"
 run = "cargo build --release --workspace --features wrapnfold-train/cuda"
 
 [tasks."build:cpu"]
-description = "Build all workspace crates with default CPU backend"
+description = "Build all workspace crates with default CPU backend in release mode"
 dir = "{{ config_root }}"
-run = "cargo build --workspace"
+run = "cargo build --release --workspace"
 
 [tasks."prepare:dataset"]
 description = "Prepare the dataset for training by downloading and extracting"
@@ -68,7 +68,7 @@ raw_args = true
 run = "cargo fmt --all"
 
 [tasks."clippy:rust"]
-description = "Run Clippy lints across all targets"
+description = "Run Clippy lints across all targets in release mode"
 dir = "{{ config_root }}"
 raw_args = true
-run = "cargo clippy --workspace --all-targets -- -D warnings"
+run = "cargo clippy --release --workspace --all-targets -- -D warnings"

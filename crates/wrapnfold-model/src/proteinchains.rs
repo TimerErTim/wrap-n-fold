@@ -419,20 +419,21 @@ impl ChainBackboneCoordinates {
         let zeros = Tensor::<2>::zeros([batch_size, num_atoms], &device);
         let ones = Tensor::<2>::ones([batch_size, num_atoms], &device);
 
+        // Local frame transform: R_x(chi) * R_z(pi - theta) * Trans(l, 0, 0)
         let r0c0 = -cos_t.clone();
-        let r0c1 = -sin_t.clone() * cos_c.clone();
-        let r0c2 = sin_t.clone() * sin_c.clone();
+        let r0c1 = -sin_t.clone();
+        let r0c2 = zeros.clone();
         let r0c3 = -l_vec.clone() * cos_t.clone();
 
-        let r1c0 = sin_t.clone();
+        let r1c0 = sin_t.clone() * cos_c.clone();
         let r1c1 = -cos_t.clone() * cos_c.clone();
-        let r1c2 = cos_t * sin_c.clone();
-        let r1c3 = l_vec * sin_t;
+        let r1c2 = -sin_c.clone();
+        let r1c3 = l_vec.clone() * sin_t.clone() * cos_c.clone();
 
-        let r2c0 = zeros.clone();
-        let r2c1 = sin_c;
+        let r2c0 = sin_t.clone() * sin_c.clone();
+        let r2c1 = -cos_t * sin_c.clone();
         let r2c2 = cos_c;
-        let r2c3 = zeros.clone();
+        let r2c3 = l_vec * sin_t * sin_c;
 
         let r3c0 = zeros.clone();
         let r3c1 = zeros.clone();

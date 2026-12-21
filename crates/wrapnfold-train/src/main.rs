@@ -26,6 +26,9 @@ struct TrainArgs {
     #[arg(long, default_value = "data/cath-dataset-nonredundant-S40")]
     data_folder: PathBuf,
 
+    #[arg(long, default_value = "out/checkpoints/default")]
+    checkpoint_dir: PathBuf,
+
     #[arg(long, default_value = "out/tensorboard-logs")]
     log_dir: PathBuf,
 
@@ -35,38 +38,38 @@ struct TrainArgs {
     #[arg(long, default_value_t = 4)]
     batch_size: usize,
 
-    #[arg(long, default_value_t = 128)]
-    chain_length: usize,
+    #[arg(long, default_value_t = 512)]
+    max_chain_length: usize,
 
-    #[arg(long, default_value_t = 10)]
+    #[arg(long, default_value_t = 1000)]
     epochs: usize,
 
     #[arg(long, default_value_t = 3e-4)]
     lr: f64,
 
-    #[arg(long, default_value_t = 10)]
-    log_every: usize,
-
     #[arg(long, default_value_t = 0.1)]
     cfg_dropout_prob: f64,
+
+    #[arg(long)]
+    resume: Option<usize>,
 }
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Command::Train(args) => {
-            let model_config =
-                WrapnfoldModelConfig::default().with_cfg_dropout_prob(args.cfg_dropout_prob);
             let cfg = TrainConfig {
                 data_folder: args.data_folder,
+                checkpoint_dir: args.checkpoint_dir,
                 log_dir: args.log_dir,
                 seed: args.seed,
                 batch_size: args.batch_size,
-                chain_length: args.chain_length,
+                max_chain_length: args.max_chain_length,
                 epochs: args.epochs,
                 learning_rate: args.lr,
-                log_every: args.log_every,
-                model_config,
+                cfg_dropout_prob: args.cfg_dropout_prob,
+                resume: args.resume,
+                model_config: WrapnfoldModelConfig::default(),
                 loss_config: LossConfig::default(),
             };
             let device = default_device();

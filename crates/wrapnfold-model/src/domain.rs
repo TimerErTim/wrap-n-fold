@@ -96,6 +96,42 @@ impl AminoAcid {
         }
     }
 
+    /// Parses a 3-letter amino acid code case-insensitively.
+    pub fn from_three_letter(code: &str) -> Self {
+        let bytes = code.as_bytes();
+        if bytes.len() != 3 {
+            return Self::Unknown;
+        }
+        let upper = [
+            bytes[0].to_ascii_uppercase(),
+            bytes[1].to_ascii_uppercase(),
+            bytes[2].to_ascii_uppercase(),
+        ];
+        match &upper {
+            b"ALA" => Self::Ala,
+            b"ARG" => Self::Arg,
+            b"ASN" => Self::Asn,
+            b"ASP" => Self::Asp,
+            b"CYS" => Self::Cys,
+            b"GLN" => Self::Gln,
+            b"GLU" => Self::Glu,
+            b"GLY" => Self::Gly,
+            b"HIS" => Self::His,
+            b"ILE" => Self::Ile,
+            b"LEU" => Self::Leu,
+            b"LYS" => Self::Lys,
+            b"MET" => Self::Met,
+            b"PHE" => Self::Phe,
+            b"PRO" => Self::Pro,
+            b"SER" => Self::Ser,
+            b"THR" => Self::Thr,
+            b"TRP" => Self::Trp,
+            b"TYR" => Self::Tyr,
+            b"VAL" => Self::Val,
+            _ => Self::Unknown,
+        }
+    }
+
     pub fn three_letter(self) -> &'static str {
         match self {
             Self::Ala => "ALA",

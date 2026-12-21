@@ -1,17 +1,33 @@
 //! Training, evaluation, and TensorBoard logging for `wrapnfold`.
 
-use std::path::PathBuf;
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 
 use anyhow::Result;
 use burn::{
-    optim::{AdamWConfig, GradientsParams},
-    tensor::{Bool, Device, Tensor, TensorData},
+    module::Module,
+    optim::{
+        AdamWConfig, GradientsParams, ModuleOptimizer,
+        lr_scheduler::module_lr_scheduler::ModuleLearningRate,
+    },
+    tensor::Device,
+    train::{
+        InferenceStep, Learner, SupervisedTraining, TrainOutput, TrainStep,
+        checkpoint::{ComposedCheckpointingStrategy, KeepLastNCheckpoints, MetricCheckpointingStrategy},
+        metric::store::{Aggregate, Direction, Split},
+    },
 };
-use rand::{RngExt, SeedableRng, rngs::StdRng};
+use rand::{SeedableRng, rngs::StdRng};
 use wrapnfold_dataload::{ClusterLevel, load_train_test_split, train_batch_loader};
 use wrapnfold_model::{
     config::{LossConfig, WrapnfoldModelConfig},
     domain::AminoAcid,
+    items::TrainBatch,
     loss::compute_loss,
     metrics::{StructureMetrics, evaluate_structure},
     model::WrapnfoldModel,
@@ -19,19 +35,28 @@ use wrapnfold_model::{
 };
 
 pub mod logger;
+pub mod metrics;
 
 use logger::TensorboardLogger;
+use metrics::{
+    BackboneRmsdMetric, CaRmsdMetric, ClashLossMetric, ClashRateMetric, DihedralMaeMetric,
+    DihedralRmseMetric, DistogramLossMetric, GeodesicLossMetric, LddtMetric, RamaAllowedMetric,
+    RamaFavoredMetric, RamaOutlierMetric, RamaZMetric, TmScoreMetric, TotalLossMetric,
+    WrapnfoldStepOutput,
+};
 
 #[derive(Debug, Clone)]
 pub struct TrainConfig {
     pub data_folder: PathBuf,
+    pub checkpoint_dir: PathBuf,
     pub log_dir: PathBuf,
     pub seed: u64,
     pub batch_size: usize,
-    pub chain_length: usize,
+    pub max_chain_length: usize,
     pub epochs: usize,
     pub learning_rate: f64,
-    pub log_every: usize,
+    pub cfg_dropout_prob: f64,
+    pub resume: Option<usize>,
     pub model_config: WrapnfoldModelConfig,
     pub loss_config: LossConfig,
 }
@@ -40,34 +65,113 @@ impl Default for TrainConfig {
     fn default() -> Self {
         Self {
             data_folder: PathBuf::from("data/cath-dataset-nonredundant-S40"),
+            checkpoint_dir: PathBuf::from("out/checkpoints/default"),
             log_dir: PathBuf::from("out/tensorboard-logs"),
             seed: 42,
             batch_size: 4,
-            chain_length: 128,
-            epochs: 10,
+            max_chain_length: 512,
+            epochs: 1000,
             learning_rate: 3e-4,
-            log_every: 10,
+            cfg_dropout_prob: 0.1,
+            resume: None,
             model_config: WrapnfoldModelConfig::default(),
             loss_config: LossConfig::default(),
         }
     }
 }
 
-pub fn sample_cfg_drop_mask(
-    batch_size: usize,
-    prob: f64,
-    rng: &mut StdRng,
-    device: &Device,
-) -> Tensor<1, Bool> {
-    let flags: Vec<bool> = (0..batch_size).map(|_| rng.random::<f64>() < prob).collect();
-    Tensor::<1, Bool>::from_data(TensorData::new(flags, [batch_size]), device)
+/// Wrapper binding `WrapnfoldModel` to loss config and the shared logger step counter.
+#[derive(Debug, Module)]
+pub struct WrapnfoldLearnerModel {
+    pub model: WrapnfoldModel,
+    #[module(skip)]
+    loss_config: LossConfig,
+    #[module(skip)]
+    step_counter: Arc<AtomicUsize>,
+}
+
+impl WrapnfoldLearnerModel {
+    pub fn new(
+        model: WrapnfoldModel,
+        loss_config: LossConfig,
+        step_counter: Arc<AtomicUsize>,
+    ) -> Self {
+        step_counter.store(model.train_step(), Ordering::Relaxed);
+        Self {
+            model,
+            loss_config,
+            step_counter,
+        }
+    }
+
+    pub fn forward_loss(&self, batch: TrainBatch, with_metrics: bool) -> WrapnfoldStepOutput {
+        let pred = self.model.step(
+            batch.x_t,
+            batch.x_k_pred,
+            &batch.aa_distr,
+            batch.t,
+            batch.k.int(),
+            Some(&batch.length_mask),
+        );
+        let losses = compute_loss(
+            &pred,
+            &batch.x_angles,
+            &batch.x_selfdistances,
+            &batch.length_mask,
+            &self.loss_config,
+        );
+        let structure_metrics = with_metrics.then(|| {
+            evaluate_first_sample(&pred, &batch.x_angles, &batch.aa_distr, &self.loss_config)
+        });
+        WrapnfoldStepOutput {
+            total_loss: losses.total_loss.mean(),
+            geodesic_loss: losses.geodesic_loss.mean(),
+            distogram_loss: losses.distogram_loss.mean(),
+            clash_loss: losses.clash_loss.mean(),
+            structure_metrics,
+        }
+    }
+}
+
+impl TrainStep for WrapnfoldLearnerModel {
+    type Input = TrainBatch;
+    type Output = WrapnfoldStepOutput;
+
+    fn step(&self, item: Self::Input) -> TrainOutput<Self::Output> {
+        let output = self.forward_loss(item, false);
+        let grads = output.total_loss.backward();
+        TrainOutput::new(self, grads, output)
+    }
+
+    fn optimize(
+        mut self,
+        optim: &mut ModuleOptimizer,
+        lr_module: ModuleLearningRate,
+        grads: GradientsParams,
+    ) -> Self {
+        let next_step = self.model.increment_train_step();
+        self.step_counter.store(next_step, Ordering::Relaxed);
+        optim.step(lr_module, self, grads)
+    }
+}
+
+impl InferenceStep for WrapnfoldLearnerModel {
+    type Input = TrainBatch;
+    type Output = WrapnfoldStepOutput;
+
+    fn step(&self, item: Self::Input) -> Self::Output {
+        self.forward_loss(item, true)
+    }
 }
 
 pub fn run_training(config: TrainConfig, device: Device) -> Result<()> {
     let mut rng = StdRng::seed_from_u64(config.seed);
-    let mut model = WrapnfoldModel::new(&config.model_config, &device);
-    let mut optim = AdamWConfig::new().init();
-    let mut tb = TensorboardLogger::new(&config.log_dir)?;
+    let tb = TensorboardLogger::new(&config.log_dir)?;
+    let step_counter = tb.step_counter();
+
+    let model = WrapnfoldModel::new(&config.model_config, &device);
+    let learner_model = WrapnfoldLearnerModel::new(model, config.loss_config.clone(), step_counter);
+    let optim = AdamWConfig::new().init();
 
     let (train, valid) =
         load_train_test_split(config.data_folder.clone(), ClusterLevel::CATH, 0.8, &mut rng)?;
@@ -75,104 +179,60 @@ pub fn run_training(config: TrainConfig, device: Device) -> Result<()> {
         train,
         config.seed,
         config.batch_size,
-        config.chain_length,
+        config.max_chain_length,
+        config.cfg_dropout_prob,
         device.clone(),
     );
     let valid_loader = train_batch_loader(
         valid,
         config.seed + 1,
         config.batch_size,
-        config.chain_length,
-        device.clone(),
+        config.max_chain_length,
+        0.0,
+        device,
     );
 
-    let mut step = 0usize;
-    for _epoch in 0..config.epochs {
-        for batch in train_loader.iter() {
-            let batch = batch?;
-            if batch.batch_size == 0 {
-                continue;
-            }
-            step += 1;
-            tb.set_step(step);
+    let checkpointing = ComposedCheckpointingStrategy::builder()
+        .add(KeepLastNCheckpoints::new(2))
+        .add(MetricCheckpointingStrategy::new(
+            &TotalLossMetric::new(),
+            Aggregate::Mean,
+            Direction::Lowest,
+            Split::Valid,
+        ))
+        .build();
 
-            let aa = if config.model_config.cfg_dropout_prob > 0.0 {
-                let drop_mask = sample_cfg_drop_mask(
-                    batch.batch_size,
-                    config.model_config.cfg_dropout_prob,
-                    &mut rng,
-                    &device,
-                );
-                batch.aa_distr.apply_cfg_dropout(&drop_mask)
-            } else {
-                batch.aa_distr.clone()
-            };
+    let mut training = SupervisedTraining::new(&config.checkpoint_dir, train_loader, valid_loader)
+        .with_metric_logger(tb)
+        .with_default_checkpointers()
+        .with_checkpointing_strategy(checkpointing)
+        .metric_train_numeric(TotalLossMetric::new())
+        .metric_train_numeric(GeodesicLossMetric::new())
+        .metric_train_numeric(DistogramLossMetric::new())
+        .metric_train_numeric(ClashLossMetric::new())
+        .metric_valid_numeric(TotalLossMetric::new())
+        .metric_valid_numeric(GeodesicLossMetric::new())
+        .metric_valid_numeric(DistogramLossMetric::new())
+        .metric_valid_numeric(ClashLossMetric::new())
+        .metric_valid_numeric(CaRmsdMetric::new())
+        .metric_valid_numeric(BackboneRmsdMetric::new())
+        .metric_valid_numeric(TmScoreMetric::new())
+        .metric_valid_numeric(LddtMetric::new())
+        .metric_valid_numeric(DihedralMaeMetric::new())
+        .metric_valid_numeric(DihedralRmseMetric::new())
+        .metric_valid_numeric(ClashRateMetric::new())
+        .metric_valid_numeric(RamaFavoredMetric::new())
+        .metric_valid_numeric(RamaAllowedMetric::new())
+        .metric_valid_numeric(RamaOutlierMetric::new())
+        .metric_valid_numeric(RamaZMetric::new())
+        .num_epochs(config.epochs);
 
-            let pred = model.step(
-                batch.x_t,
-                batch.x_k_pred,
-                &aa,
-                batch.t,
-                batch.k.int(),
-                Some(&batch.length_mask),
-            );
-            let losses = compute_loss(
-                &pred,
-                &batch.x_angles,
-                &batch.x_selfdistances,
-                &batch.length_mask,
-                &config.loss_config,
-            );
-            let loss = losses.total_loss.clone().mean();
-            let grads = GradientsParams::from_grads(loss.backward(), &model);
-            model = optim.step(config.learning_rate, model, grads);
-
-            if step.is_multiple_of(config.log_every) {
-                tb.log_scalar("train/total_loss", loss.into_scalar::<f32>())?;
-                tb.log_scalar(
-                    "train/geodesic_loss",
-                    losses.geodesic_loss.mean().into_scalar::<f32>(),
-                )?;
-                tb.log_scalar(
-                    "train/distogram_loss",
-                    losses.distogram_loss.mean().into_scalar::<f32>(),
-                )?;
-                tb.log_scalar(
-                    "train/clash_loss",
-                    losses.clash_loss.mean().into_scalar::<f32>(),
-                )?;
-            }
-        }
-
-        if let Some(Ok(batch)) = valid_loader.iter().next()
-            && batch.batch_size > 0
-        {
-            let pred = model.step(
-                batch.x_t,
-                batch.x_k_pred,
-                &batch.aa_distr,
-                batch.t,
-                batch.k.int(),
-                Some(&batch.length_mask),
-            );
-            let losses = compute_loss(
-                &pred,
-                &batch.x_angles,
-                &batch.x_selfdistances,
-                &batch.length_mask,
-                &config.loss_config,
-            );
-            tb.log_scalar(
-                "valid/total_loss",
-                losses.total_loss.mean().into_scalar::<f32>(),
-            )?;
-            let metrics = evaluate_first_sample(&pred, &batch.x_angles, &batch.aa_distr, &config.loss_config);
-            tb.log_structure_metrics("valid", &metrics)?;
-        }
-
-        tb.flush()?;
+    if let Some(epoch) = config.resume {
+        training = training.checkpoint(epoch);
     }
 
+    let learner = Learner::new(learner_model, optim, config.learning_rate);
+    let _result = training.launch(learner);
     Ok(())
 }
 
@@ -224,10 +284,22 @@ fn evaluate_first_sample(
 
     let n_atoms = valid_len * 3;
     let pred_backbone: Vec<[f32; 3]> = (0..n_atoms)
-        .map(|i| [pred_coords_vec[i * 3], pred_coords_vec[i * 3 + 1], pred_coords_vec[i * 3 + 2]])
+        .map(|i| {
+            [
+                pred_coords_vec[i * 3],
+                pred_coords_vec[i * 3 + 1],
+                pred_coords_vec[i * 3 + 2],
+            ]
+        })
         .collect();
     let target_backbone: Vec<[f32; 3]> = (0..n_atoms)
-        .map(|i| [target_coords_vec[i * 3], target_coords_vec[i * 3 + 1], target_coords_vec[i * 3 + 2]])
+        .map(|i| {
+            [
+                target_coords_vec[i * 3],
+                target_coords_vec[i * 3 + 1],
+                target_coords_vec[i * 3 + 2],
+            ]
+        })
         .collect();
 
     evaluate_structure(

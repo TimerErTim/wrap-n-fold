@@ -1,6 +1,6 @@
 use burn::{
     Tensor,
-    module::Module,
+    module::{Module, Param, ParamId},
     nn::{
         Dropout, DropoutConfig, Gelu, LayerNorm, LayerNormConfig, Linear, LinearConfig,
     },
@@ -132,10 +132,7 @@ pub struct WrapnfoldModel {
     activation: Gelu,
     #[module(skip)]
     d_model: usize,
-    #[module(skip)]
-    cfg_dropout_prob: f64,
-    #[module(skip)]
-    device: Device,
+    train_step: Param<Tensor<1, Int>>,
 }
 
 impl WrapnfoldModel {
@@ -172,13 +169,25 @@ impl WrapnfoldModel {
             out_proj: LinearConfig::new(d, OUTPUT_DIM).init(device),
             activation: Gelu::new(),
             d_model: d,
-            cfg_dropout_prob: config.cfg_dropout_prob,
-            device: device.clone(),
+            train_step: Param::initialized(ParamId::new(), Tensor::<1, Int>::zeros([1], device)),
         }
     }
 
-    pub fn cfg_dropout_prob(&self) -> f64 {
-        self.cfg_dropout_prob
+    fn device(&self) -> Device {
+        self.out_proj.weight.device()
+    }
+
+    /// Returns the persisted global optimizer step count stored in the model.
+    pub fn train_step(&self) -> usize {
+        self.train_step.val().into_scalar::<i64>().max(0) as usize
+    }
+
+    /// Increments the persisted global optimizer step count and returns the new value.
+    pub fn increment_train_step(&mut self) -> usize {
+        let next = self.train_step.val().add_scalar(1);
+        let val = next.clone().into_scalar::<i64>().max(0) as usize;
+        self.train_step = Param::initialized(self.train_step.id, next);
+        val
     }
 
     /// Predicts denoised `x_1` backbone torsion angles given noised `x_t`, coarser `previous`,
@@ -204,7 +213,7 @@ impl WrapnfoldModel {
         let mut h = self.input_proj.forward(x_in);
 
         // Positional encoding along sequence dimension
-        let pos = sinusoidal_encoding(l, self.d_model, &self.device).unsqueeze_dim::<3>(0);
+        let pos = sinusoidal_encoding(l, self.d_model, &self.device()).unsqueeze_dim::<3>(0);
         h = h + pos;
 
         // Timestep conditioning [B, 1, D]
@@ -256,7 +265,7 @@ impl WrapnfoldModel {
         let uncond_aa = AminoAcidDistribution::zeros(
             amino_acid_distribution.batch_size(),
             amino_acid_distribution.chain_length(),
-            &self.device,
+            &self.device(),
         );
         let uncond = self.step(noised, previous, &uncond_aa, t, k, length_mask);
         let guided = interpolate_torus(uncond.angles, cond.angles, cfg_scale);
@@ -279,21 +288,22 @@ impl WrapnfoldModel {
         let full_len = amino_acid_distribution.chain_length();
         let schedule = Self::coarsity_schedule();
 
+        let dev = self.device();
         let init_len = full_len.div_ceil(schedule[0]);
-        let mut previous = DihedralAngleChain::zeroes(b, init_len, &self.device);
+        let mut previous = DihedralAngleChain::zeroes(b, init_len, &dev);
 
         for (stage, &scale) in schedule.iter().enumerate() {
             let stage_len = full_len.div_ceil(scale);
             let down_aa = amino_acid_distribution.downsample(scale);
             let prev_aligned = previous.slice_length(stage_len);
             let previous_sincos = prev_aligned.sincos();
-            let k_tensor = Tensor::<1, Int>::full([b], scale as i64, &self.device);
+            let k_tensor = Tensor::<1, Int>::full([b], scale as i64, &dev);
 
-            let mut x_t = DihedralAngleChain::random_uniform(b, stage_len, &self.device);
+            let mut x_t = DihedralAngleChain::random_uniform(b, stage_len, &dev);
 
             for i in 0..steps {
                 let t_val = i as f64 / steps as f64;
-                let t_tensor = Tensor::<1>::full([b], t_val, &self.device);
+                let t_tensor = Tensor::<1>::full([b], t_val, &dev);
                 let x_1_pred = self.step_cfg(
                     x_t.clone().sincos(),
                     previous_sincos.clone(),
@@ -325,15 +335,16 @@ impl WrapnfoldModel {
     }
 
     fn time_embedding(&self, t: Tensor<1>, batch_size: usize) -> Tensor<2> {
+        let dev = self.device();
         let half = self.d_model / 2;
         let freqs: Vec<f32> = (0..half)
             .map(|i| (-((i as f32) / (half.max(1) as f32)) * 10_000.0_f32.ln()).exp())
             .collect();
-        let freq_t = Tensor::<1>::from_data(freqs.as_slice(), &self.device).unsqueeze_dim::<2>(0);
+        let freq_t = Tensor::<1>::from_data(freqs.as_slice(), &dev).unsqueeze_dim::<2>(0);
         let args = t.unsqueeze_dim::<2>(1) * freq_t;
         let mut emb = Tensor::cat(vec![args.clone().sin(), args.cos()], 1);
         if emb.dims()[1] < self.d_model {
-            let pad = Tensor::zeros([batch_size, self.d_model - emb.dims()[1]], &self.device);
+            let pad = Tensor::zeros([batch_size, self.d_model - emb.dims()[1]], &dev);
             emb = Tensor::cat(vec![emb, pad], 1);
         } else if emb.dims()[1] > self.d_model {
             emb = emb.slice(s![.., ..self.d_model]);

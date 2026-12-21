@@ -1,20 +1,28 @@
 use anyhow::{Context, Error, Result};
-use burn::{Tensor, data::{
-    dataloader::{DataLoader, DataLoaderBuilder, batcher::Batcher}, dataset::{
-        Dataset, DatasetError, InMemDataset, transform::{
-            ComposedDataset, PartialDataset, SelectionDataset, ShuffledDataset,
+use burn::{
+    Tensor,
+    data::{
+        dataloader::{DataLoader, DataLoaderBuilder, batcher::Batcher},
+        dataset::{
+            Dataset, DatasetError, InMemDataset,
+            transform::{ComposedDataset, PartialDataset, SelectionDataset, ShuffledDataset},
         },
     },
-}, tensor::TensorData};
-use rand::{RngExt, SeedableRng, rngs::StdRng, seq::IndexedRandom};
+    tensor::TensorData,
+};
+use rand::{RngExt, SeedableRng, rngs::StdRng};
 use rustc_hash::FxHashMap;
 use std::{
-    fs::File, io::{BufRead, BufReader}, path::Path, sync::{Arc, Mutex},
+    f32::consts::PI,
+    fs::File,
+    io::{BufRead, BufReader},
+    path::Path,
+    sync::{Arc, Mutex},
 };
 use structscope_core::{ParseOptions, Residue, Structure};
 use structscope_features::dihedral::{self, ResidueDihedrals};
 use wrapnfold_model::{
-    domain::{AminoAcid, interpolate_torus_tensor},
+    domain::{AminoAcid, NUM_AMINO_ACIDS},
     items::TrainBatch,
     model::WrapnfoldModel,
     proteinchains::{
@@ -252,7 +260,10 @@ fn map_domain_list_to_loaded(
             let mut dihedrals = Vec::with_capacity(chain_length);
 
             for angles in chain {
-                dihedrals.push((angles.phi.unwrap_or(0.0) as f32, angles.psi.unwrap_or(0.0) as f32));
+                dihedrals.push((
+                    angles.phi.unwrap_or(0.0).to_radians() as f32,
+                    angles.psi.unwrap_or(0.0).to_radians() as f32,
+                ));
                 let found_residue = found_chain.residues.iter().find(|residue| residue.seq_number == angles.seq_number).unwrap().clone();
                 for atom_name in ["N", "CA", "C"] {
                     let atom = found_residue.atoms.iter().find(|atom| atom.name == atom_name).unwrap();
@@ -274,92 +285,223 @@ fn map_domain_list_to_loaded(
 
 pub struct TrainBatcher {
     rng: Arc<Mutex<StdRng>>,
-    chain_length: usize,
+    max_chain_length: usize,
+    cfg_dropout_prob: f64,
 }
 
 impl TrainBatcher {
-    pub fn new(seed: u64, chain_length: usize) -> Self {
+    pub fn new(seed: u64, max_chain_length: usize, cfg_dropout_prob: f64) -> Self {
         Self {
             rng: Arc::new(Mutex::new(StdRng::seed_from_u64(seed))),
-            chain_length,
+            max_chain_length,
+            cfg_dropout_prob,
         }
     }
 }
 
+fn wrap_torus_f32(angle: f32) -> f32 {
+    let two_pi = 2.0 * PI;
+    let shifted = angle + PI;
+    shifted - (shifted / two_pi).floor() * two_pi - PI
+}
+
+fn downsample_angles(angles: &[(f32, f32)], window: usize) -> Vec<(f32, f32)> {
+    if window <= 1 {
+        return angles.to_vec();
+    }
+    angles
+        .chunks(window)
+        .map(|chunk| {
+            let (mut s_phi, mut c_phi, mut s_psi, mut c_psi) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+            for &(phi, psi) in chunk {
+                s_phi += phi.sin();
+                c_phi += phi.cos();
+                s_psi += psi.sin();
+                c_psi += psi.cos();
+            }
+            (s_phi.atan2(c_phi), s_psi.atan2(c_psi))
+        })
+        .collect()
+}
+
+fn upsample_angles(angles: &[(f32, f32)], scale: usize, target_len: usize) -> Vec<(f32, f32)> {
+    let mut out = Vec::with_capacity(target_len);
+    for &pair in angles {
+        for _ in 0..scale {
+            if out.len() == target_len {
+                return out;
+            }
+            out.push(pair);
+        }
+    }
+    out.resize(target_len, (0.0, 0.0));
+    out
+}
+
+fn downsample_aa_probs(aas: &[AminoAcid], window: usize) -> Vec<[f32; NUM_AMINO_ACIDS]> {
+    let chunks = aas.len().div_ceil(window.max(1));
+    let mut out = Vec::with_capacity(chunks);
+    for chunk in aas.chunks(window.max(1)) {
+        let mut probs = [0.0f32; NUM_AMINO_ACIDS];
+        let denom = chunk.len() as f32;
+        for &aa in chunk {
+            let idx = aa as usize;
+            if idx < NUM_AMINO_ACIDS {
+                probs[idx] += 1.0 / denom;
+            }
+        }
+        out.push(probs);
+    }
+    out
+}
+
 impl Batcher<LoadedStructure, TrainBatch> for TrainBatcher {
     fn batch(&self, items: Vec<LoadedStructure>, device: &burn::prelude::Device) -> TrainBatch {
-        let total_coarsity: usize = WrapnfoldModel::GOARSITY_FACTORS.iter().product();
-        let chain_length = self.chain_length.div_ceil(total_coarsity) * total_coarsity;
         let goarsity_levels = WrapnfoldModel::coarsity_schedule();
+        let coarsest = goarsity_levels[0];
 
         let mut rng = self.rng.lock().unwrap();
 
-        let mut coordinates_batch = Vec::with_capacity(items.len());
-        let mut dihedrals_batch = Vec::with_capacity(items.len());
-        let mut amino_acids_batch = Vec::with_capacity(items.len());
-        let mut lengths = Vec::with_capacity(items.len());
-        let mut t_vals = Vec::with_capacity(items.len());
-        let mut k_vals = Vec::with_capacity(items.len());
+        let mut x1_batch: Vec<Vec<(f32, f32)>> = Vec::with_capacity(items.len());
+        let mut xt_batch: Vec<Vec<(f32, f32)>> = Vec::with_capacity(items.len());
+        let mut prev_batch: Vec<Vec<(f32, f32)>> = Vec::with_capacity(items.len());
+        let mut aa_batch: Vec<Vec<[f32; NUM_AMINO_ACIDS]>> = Vec::with_capacity(items.len());
+        let mut raw_coords_batch: Vec<Option<Vec<(f32, f32, f32)>>> = Vec::with_capacity(items.len());
+        let mut eff_lengths: Vec<usize> = Vec::with_capacity(items.len());
+        let mut t_vals: Vec<f32> = Vec::with_capacity(items.len());
+        let mut k_vals: Vec<usize> = Vec::with_capacity(items.len());
 
         for item in &items {
             let Some(chain) = item.chains.first() else {
                 continue;
             };
-            let start = if chain.length > chain_length {
-                rng.random_range(0..=(chain.length - chain_length))
+            let start = if chain.length > self.max_chain_length {
+                rng.random_range(0..=(chain.length - self.max_chain_length))
             } else {
                 0
             };
-            let end = (start + chain_length).min(chain.length);
-            let actual_len = end - start;
+            let end = (start + self.max_chain_length).min(chain.length);
+            let raw_angles = &chain.backbone_dihedrals[start..end];
+            let raw_aas = &chain.amino_acids[start..end];
 
-            coordinates_batch.push(chain.backbone_coordinates[start * 3..end * 3].to_vec());
-            dihedrals_batch.push(chain.backbone_dihedrals[start..end].to_vec());
-            amino_acids_batch.push(chain.amino_acids[start..end].to_vec());
-            lengths.push(actual_len);
-            t_vals.push(rng.random::<f32>());
-            k_vals.push(*goarsity_levels.choose(&mut rng).unwrap() as f32);
+            let k_idx = rng.random_range(0..goarsity_levels.len());
+            let k = goarsity_levels[k_idx];
+            let t = rng.random::<f32>();
+            let drop_cfg = self.cfg_dropout_prob > 0.0 && rng.random::<f64>() < self.cfg_dropout_prob;
+
+            let x1 = downsample_angles(raw_angles, k);
+            let eff_len = x1.len();
+
+            let prev = if k >= coarsest {
+                vec![(0.0, 0.0); eff_len]
+            } else {
+                let prev_scale = goarsity_levels[k_idx - 1];
+                let coarse = downsample_angles(raw_angles, prev_scale);
+                upsample_angles(&coarse, prev_scale / k, eff_len)
+            };
+
+            let xt: Vec<(f32, f32)> = x1
+                .iter()
+                .map(|&(phi1, psi1)| {
+                    let phi0 = rng.random_range(-PI..PI);
+                    let psi0 = rng.random_range(-PI..PI);
+                    (
+                        wrap_torus_f32(phi0 + t * wrap_torus_f32(phi1 - phi0)),
+                        wrap_torus_f32(psi0 + t * wrap_torus_f32(psi1 - psi0)),
+                    )
+                })
+                .collect();
+
+            let aa_probs = if drop_cfg {
+                vec![[0.0f32; NUM_AMINO_ACIDS]; eff_len]
+            } else {
+                downsample_aa_probs(raw_aas, k)
+            };
+
+            let raw_coords = if k == 1 {
+                Some(chain.backbone_coordinates[start * 3..end * 3].to_vec())
+            } else {
+                None
+            };
+
+            x1_batch.push(x1);
+            xt_batch.push(xt);
+            prev_batch.push(prev);
+            aa_batch.push(aa_probs);
+            raw_coords_batch.push(raw_coords);
+            eff_lengths.push(eff_len);
+            t_vals.push(t);
+            k_vals.push(k);
         }
         drop(rng);
 
-        let batch_size = lengths.len();
-        let coordinates =
-            ChainBackboneCoordinates::from_xyz_vec(coordinates_batch, chain_length, device);
-        let aa_distr = AminoAcidDistribution::from_vec(amino_acids_batch, chain_length, device);
-        let x_1 = DihedralAngleChain::from_dihedrals_vec(dihedrals_batch, chain_length, device);
-        let length_mask = lengths_to_mask(lengths.as_slice(), chain_length, device);
+        let batch_size = eff_lengths.len();
+        let chain_length = eff_lengths.iter().copied().max().unwrap_or(0);
 
-        let x_0 = DihedralAngleChain::random_uniform(batch_size, chain_length, device);
-        let t_tensor = Tensor::<1>::from_data(TensorData::from(t_vals.as_slice()), device);
-        let t_bcast = t_tensor.clone().unsqueeze_dim::<2>(1).unsqueeze_dim::<3>(2);
-        let x_t_angles = DihedralAngleChain {
-            angles: interpolate_torus_tensor(x_0.angles, x_1.angles.clone(), t_bcast),
-            goarsity: x_1.goarsity.clone(),
-            lengths: lengths.clone(),
+        let mut x1_angles = DihedralAngleChain::from_dihedrals_vec(x1_batch, chain_length, device);
+        let mut xt_angles = DihedralAngleChain::from_dihedrals_vec(xt_batch, chain_length, device);
+        let mut prev_angles = DihedralAngleChain::from_dihedrals_vec(prev_batch, chain_length, device);
+
+        let k_i64: Vec<i64> = k_vals.iter().map(|&k| k as i64).collect();
+        let k_int = Tensor::<1, burn::tensor::Int>::from_data(TensorData::new(k_i64, [batch_size]), device);
+        x1_angles.goarsity = k_int.clone();
+        xt_angles.goarsity = k_int.clone();
+        prev_angles.goarsity = k_int.clone();
+
+        let mut aa_data = Vec::with_capacity(batch_size * chain_length * NUM_AMINO_ACIDS);
+        for probs in aa_batch {
+            for p in probs.iter().take(chain_length) {
+                aa_data.extend_from_slice(p);
+            }
+            for _ in probs.len()..chain_length {
+                aa_data.extend_from_slice(&[0.0f32; NUM_AMINO_ACIDS]);
+            }
+        }
+        let aa_tensor = Tensor::<1>::from_data(aa_data.as_slice(), device)
+            .reshape([batch_size, chain_length, NUM_AMINO_ACIDS]);
+        let lens_i64: Vec<i64> = eff_lengths.iter().map(|&l| l as i64).collect();
+        let aa_distr = AminoAcidDistribution {
+            probabilities: aa_tensor,
+            goarsity: k_int,
+            lengths: Tensor::<1, burn::tensor::Int>::from_data(
+                TensorData::new(lens_i64, [batch_size]),
+                device,
+            ),
         };
 
-        // Build coarse prior by downsampling x_1 at the coarsest scale present in this batch
-        let coarse_scale = k_vals
-            .iter()
-            .copied()
-            .fold(1.0f32, f32::max) as usize;
-        let x_k_pred = if coarse_scale >= total_coarsity {
-            DihedralAngleChain::zeroes(batch_size, chain_length, device).sincos()
-        } else {
-            x_1.downsample(coarse_scale)
-                .upsample(coarse_scale)
-                .slice_length(chain_length)
-                .sincos()
+        let length_mask = lengths_to_mask(eff_lengths.as_slice(), chain_length, device);
+        let t_tensor = Tensor::<1>::from_data(TensorData::from(t_vals.as_slice()), device);
+        let k_f32: Vec<f32> = k_vals.iter().map(|&k| k as f32).collect();
+
+        // Real PDB distances for fine (k=1) samples; reconstructed distances for coarse samples.
+        let dist_slices: Vec<Tensor<3>> = (0..batch_size)
+            .map(|i| {
+                let coords = if let Some(ref xyz) = raw_coords_batch[i] {
+                    ChainBackboneCoordinates::from_xyz_vec(vec![xyz.clone()], chain_length, device)
+                } else {
+                    let single_angles = x1_angles.angles.clone().slice(burn::tensor::s![i..i + 1, .., ..]);
+                    let single_chain = DihedralAngleChain {
+                        angles: single_angles,
+                        goarsity: Tensor::ones([1], device),
+                        lengths: vec![eff_lengths[i]],
+                    };
+                    ChainBackboneCoordinates::from_torsion_angled_chain(single_chain)
+                };
+                coords.pairwise_distances().distances
+            })
+            .collect();
+        let x_selfdistances = ChainBackboneDistances {
+            distances: Tensor::cat(dist_slices, 0),
         };
 
         TrainBatch {
             aa_distr,
-            x_t: x_t_angles.sincos(),
-            x_k_pred,
+            x_t: xt_angles.sincos(),
+            x_k_pred: prev_angles.sincos(),
             t: t_tensor,
-            k: Tensor::from_data(TensorData::from(k_vals.as_slice()), device),
-            x_angles: x_1,
-            x_selfdistances: ChainBackboneDistances::from(coordinates),
+            k: Tensor::from_data(TensorData::from(k_f32.as_slice()), device),
+            x_angles: x1_angles,
+            x_selfdistances,
             length_mask,
             batch_size,
             chain_length,
@@ -371,10 +513,11 @@ pub fn train_batch_loader(
     dataset: impl Dataset<LoadedStructure> + 'static,
     seed: u64,
     batch_size: usize,
-    chain_length: usize,
+    max_chain_length: usize,
+    cfg_dropout_prob: f64,
     device: burn::prelude::Device,
 ) -> Arc<dyn DataLoader<TrainBatch>> {
-    DataLoaderBuilder::new(TrainBatcher::new(seed, chain_length))
+    DataLoaderBuilder::new(TrainBatcher::new(seed, max_chain_length, cfg_dropout_prob))
         .num_workers(4)
         .shuffle(seed)
         .set_device(device)
@@ -383,27 +526,5 @@ pub fn train_batch_loader(
 }
 
 pub fn residue_to_amino_acid(residue: &Residue) -> AminoAcid {
-    match residue.name.as_str() {
-        "ALA" => AminoAcid::Ala,
-        "ARG" => AminoAcid::Arg,
-        "ASN" => AminoAcid::Asn,
-        "ASP" => AminoAcid::Asp,
-        "CYS" => AminoAcid::Cys,
-        "GLN" => AminoAcid::Gln,
-        "GLU" => AminoAcid::Glu,
-        "GLY" => AminoAcid::Gly,
-        "HIS" => AminoAcid::His,
-        "ILE" => AminoAcid::Ile,
-        "LEU" => AminoAcid::Leu,
-        "LYS" => AminoAcid::Lys,
-        "MET" => AminoAcid::Met,
-        "PHE" => AminoAcid::Phe,
-        "PRO" => AminoAcid::Pro,
-        "SER" => AminoAcid::Ser,
-        "THR" => AminoAcid::Thr,
-        "TRP" => AminoAcid::Trp,
-        "TYR" => AminoAcid::Tyr,
-        "VAL" => AminoAcid::Val,
-        _ => AminoAcid::Unknown,
-    }
+    AminoAcid::from_three_letter(&residue.name)
 }

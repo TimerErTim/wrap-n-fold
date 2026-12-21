@@ -16,7 +16,6 @@ use burn::train::{
     },
 };
 use rustc_hash::FxHashMap;
-use wrapnfold_model::metrics::StructureMetrics;
 
 pub struct TensorboardLogger {
     writer: tboard::EventWriter<File>,
@@ -56,38 +55,10 @@ impl TensorboardLogger {
             .context("Failed to write scalar to TensorBoard")
     }
 
-    pub fn log_structure_metrics(&mut self, prefix: &str, metrics: &StructureMetrics) -> Result<()> {
-        self.log_scalar(&format!("{prefix}/ca_rmsd"), metrics.ca_rmsd)?;
-        self.log_scalar(&format!("{prefix}/backbone_rmsd"), metrics.backbone_rmsd)?;
-        self.log_scalar(&format!("{prefix}/tm_score"), metrics.tm_score)?;
-        self.log_scalar(&format!("{prefix}/lddt"), metrics.lddt)?;
-        self.log_scalar(
-            &format!("{prefix}/dihedral_mae_deg"),
-            metrics.dihedral_mae_deg,
-        )?;
-        self.log_scalar(
-            &format!("{prefix}/dihedral_rmse_deg"),
-            metrics.dihedral_rmse_deg,
-        )?;
-        self.log_scalar(&format!("{prefix}/clash_rate"), metrics.clash_rate)?;
-        self.log_scalar(
-            &format!("{prefix}/rama_favored_pct"),
-            metrics.ramachandran.favored_pct,
-        )?;
-        self.log_scalar(
-            &format!("{prefix}/rama_allowed_pct"),
-            metrics.ramachandran.allowed_pct,
-        )?;
-        self.log_scalar(
-            &format!("{prefix}/rama_outlier_pct"),
-            metrics.ramachandran.outlier_pct,
-        )?;
-        self.log_scalar(&format!("{prefix}/rama_z"), metrics.ramachandran.rama_z)?;
-        Ok(())
-    }
-
     pub fn flush(&mut self) -> Result<()> {
-        self.writer.flush().context("Failed to flush TensorBoard writer")
+        self.writer
+            .flush()
+            .context("Failed to flush TensorBoard writer")
     }
 }
 
