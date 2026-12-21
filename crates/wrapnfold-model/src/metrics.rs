@@ -1,15 +1,10 @@
 use std::f32::consts::PI;
 
 use serde::{Deserialize, Serialize};
+pub use structscope_features::ramachandran::RamachandranClass;
+use structscope_features::ramachandran::classify as structscope_rama_classify;
 
 use crate::domain::{AminoAcid, RamaClass};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum RamaRegion {
-    Favored,
-    Allowed,
-    Outlier,
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RamaStats {
@@ -82,18 +77,16 @@ fn rama_density(phi_deg: f32, psi_deg: f32, class: RamaClass) -> f32 {
     }
 }
 
-pub fn classify_ramachandran(phi_rad: f32, psi_rad: f32, class: RamaClass) -> RamaRegion {
-    let d = rama_density(phi_rad.to_degrees(), psi_rad.to_degrees(), class);
-    if d >= 0.35 {
-        RamaRegion::Favored
-    } else if d >= 0.05 {
-        RamaRegion::Allowed
-    } else {
-        RamaRegion::Outlier
-    }
+pub fn classify_ramachandran(phi_rad: f32, psi_rad: f32, aa: AminoAcid) -> RamachandranClass {
+    structscope_rama_classify(
+        (phi_rad.to_degrees()) as f64,
+        (psi_rad.to_degrees()) as f64,
+        aa.three_letter(),
+    )
 }
 
-/// Computes Ramachandran favored/allowed/outlier percentages and an empirical Rama-Z score.
+/// Computes Ramachandran favored/allowed/outlier percentages via `structscope-features`
+/// and an empirical class-aware Rama-Z score.
 pub fn ramachandran_stats(angles: &[(f32, f32)], aa: &[AminoAcid]) -> RamaStats {
     let n = angles.len().min(aa.len());
     if n == 0 {
@@ -115,13 +108,12 @@ pub fn ramachandran_stats(angles: &[(f32, f32)], aa: &[AminoAcid]) -> RamaStats 
         let next = if i + 1 < n { Some(aa[i + 1]) } else { None };
         let class = aa[i].rama_class(next);
         let (phi, psi) = angles[i];
-        let d = rama_density(phi.to_degrees(), psi.to_degrees(), class);
-        match classify_ramachandran(phi, psi, class) {
-            RamaRegion::Favored => favored += 1,
-            RamaRegion::Allowed => allowed += 1,
-            RamaRegion::Outlier => outlier += 1,
+        match classify_ramachandran(phi, psi, aa[i]) {
+            RamachandranClass::Favored => favored += 1,
+            RamachandranClass::Allowed => allowed += 1,
+            RamachandranClass::Outlier => outlier += 1,
         }
-        // Standardize log-density against baseline favored/allowed log-likelihood
+        let d = rama_density(phi.to_degrees(), psi.to_degrees(), class);
         let ll = (d.max(1e-6)).ln();
         let (mu, sigma) = match class {
             RamaClass::General => (-0.85, 1.15),

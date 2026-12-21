@@ -4,13 +4,13 @@ use burn::tensor::{Bool, Device, Int, Tensor, TensorData};
 use wrapnfold_model::{
     config::{LossConfig, WrapnfoldModelConfig},
     domain::{
-        AminoAcid, L_C_N, L_CA_C, L_N_CA, NUM_AMINO_ACIDS, RamaClass, angular_difference,
+        AminoAcid, L_C_N, L_CA_C, L_N_CA, NUM_AMINO_ACIDS, angular_difference,
         interpolate_torus, target_velocity, wrap_torus,
     },
     loss::compute_loss,
     metrics::{
-        RamaRegion, clash_rate, classify_ramachandran, dihedral_mae_rmse_deg, evaluate_structure,
-        kabsch_rmsd, lddt_score, ramachandran_stats, tm_score,
+        RamachandranClass, clash_rate, classify_ramachandran, dihedral_mae_rmse_deg,
+        evaluate_structure, kabsch_rmsd, lddt_score, ramachandran_stats, tm_score,
     },
     model::WrapnfoldModel,
     proteinchains::{
@@ -218,21 +218,21 @@ fn model_coarsity_schedule_step_cfg_and_run() {
 #[test]
 fn ramachandran_and_structure_metrics_behave_as_expected() {
     assert_eq!(
-        classify_ramachandran(-63.0f32.to_radians(), -43.0f32.to_radians(), RamaClass::General),
-        RamaRegion::Favored
+        classify_ramachandran(-63.0f32.to_radians(), -43.0f32.to_radians(), AminoAcid::Ala),
+        RamachandranClass::Favored
     );
     assert_eq!(
-        classify_ramachandran(-120.0f32.to_radians(), 130.0f32.to_radians(), RamaClass::General),
-        RamaRegion::Favored
+        classify_ramachandran(-120.0f32.to_radians(), 130.0f32.to_radians(), AminoAcid::Ala),
+        RamachandranClass::Favored
     );
     assert_eq!(
-        classify_ramachandran(160.0f32.to_radians(), -160.0f32.to_radians(), RamaClass::General),
-        RamaRegion::Outlier
+        classify_ramachandran(120.0f32.to_radians(), 120.0f32.to_radians(), AminoAcid::Gly),
+        RamachandranClass::Outlier
     );
 
     let favored_angles = vec![(-63.0f32.to_radians(), -43.0f32.to_radians()); 4];
-    let outlier_angles = vec![(160.0f32.to_radians(), -160.0f32.to_radians()); 4];
-    let aas = vec![AminoAcid::Ala; 4];
+    let outlier_angles = vec![(120.0f32.to_radians(), 120.0f32.to_radians()); 4];
+    let aas = vec![AminoAcid::Gly; 4];
 
     let fav_stats = ramachandran_stats(&favored_angles, &aas);
     let out_stats = ramachandran_stats(&outlier_angles, &aas);

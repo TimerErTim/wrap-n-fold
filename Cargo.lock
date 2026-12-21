@@ -7656,6 +7656,7 @@ dependencies = [
  "burn",
  "serde",
  "serde_json",
+ "structscope-features",
 ]
 
 [[package]]

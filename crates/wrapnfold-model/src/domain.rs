@@ -96,6 +96,32 @@ impl AminoAcid {
         }
     }
 
+    pub fn three_letter(self) -> &'static str {
+        match self {
+            Self::Ala => "ALA",
+            Self::Arg => "ARG",
+            Self::Asn => "ASN",
+            Self::Asp => "ASP",
+            Self::Cys => "CYS",
+            Self::Gln => "GLN",
+            Self::Glu => "GLU",
+            Self::Gly => "GLY",
+            Self::His => "HIS",
+            Self::Ile => "ILE",
+            Self::Leu => "LEU",
+            Self::Lys => "LYS",
+            Self::Met => "MET",
+            Self::Phe => "PHE",
+            Self::Pro => "PRO",
+            Self::Ser => "SER",
+            Self::Thr => "THR",
+            Self::Trp => "TRP",
+            Self::Tyr => "TYR",
+            Self::Val => "VAL",
+            Self::Unknown => "UNK",
+        }
+    }
+
     pub fn rama_class(self, next: Option<AminoAcid>) -> RamaClass {
         match self {
             Self::Gly => RamaClass::Glycine,
