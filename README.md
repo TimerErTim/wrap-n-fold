@@ -1,32 +1,29 @@
-# depixy
+# wrap-n-fold
 
-Anime video depixelizer built in pure Rust with [Burn](https://burn.dev/) (`0.21`), CUDA acceleration, custom TensorBoard event logging (`crates/tensorboard-logger`), and `mise` task management.
+Flow-matching diffusion model for sequence-guided protein backbone folding in pure Rust with Burn (`0.22`), coarse-to-fine dihedral refinement, and TensorBoard logging.
 
 ## Workspace Crates
 
-- `crates/tensorboard-logger`: Pure-Rust TFRecord / TFEvent writer for scalars, text, histograms, and PNG image comparison grids.
-- `crates/depixy-data`: Video discovery, `ffprobe`/`ffmpeg` raw RGB clip streaming, pre-existing mosaic filtering, temporally-stable random-region pixelation, JPEG simulation, and clip-consistent anime augmentations.
-- `crates/depixy-model`: Spatio-temporal residual U-Net (`DepixyNet<B>`) with channel attention, 3D temporal bottleneck, autodiff-safe `InterpolateMode::Nearest` + `Conv2d` upsampling, and composite masked/edge/temporal losses.
-- `crates/depixy-train`: Infinite/bounded CUDA training loop, atomic `BurnpackStore` + `NamedMpkFileRecorder` checkpointing and resume, validation, and TensorBoard logging.
+- `crates/wrapnfold-model`: Torus math, protein chain representations, NeRF-style backbone reconstruction, coarse-to-fine Transformer flow model (`WrapnfoldModel`), geodesic/distogram losses, and structural accuracy metrics (RMSD, TM-score, lDDT, Ramachandran, Rama-Z).
+- `crates/wrapnfold-dataload`: CATH domain dataset loading, cluster-aware train/test splitting, dihedral/coordinate extraction, and variable-length batching with flow-matching interpolation.
+- `crates/wrapnfold-train`: Training loop wiring, `tboard`-based TensorBoard `MetricLogger`, dataset inspection binary, and CLI.
 
-## Quickstart
+## Commands
 
 ```bash
-# 1. Provision user-local CUDA NVRTC + headers (no sudo required)
-mise run setup:cuda
-
-# 2. Build workspace with CUDA support
+# Build workspace
 mise run build
 
-# 3. Run CPU unit tests
+# Run tests
 mise run test
 
-# 4. Run CUDA integration tests
-mise run test:cuda
+# Inspect CATH dataset splits
+cargo run --release -p wrapnfold-train --bin inspect_dataset
 
-# 5. Run bounded CUDA smoke training
-mise run train:smoke
+# Format and lint
+mise run fmt:rust
+mise run clippy:rust
 
-# 6. Inspect TensorBoard metrics and depixelation comparison grids
+# Start TensorBoard
 mise run run:tensorboard
 ```

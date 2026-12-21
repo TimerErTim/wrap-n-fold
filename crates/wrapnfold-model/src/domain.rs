@@ -2,24 +2,41 @@ use std::f64::consts::PI;
 
 use burn::Tensor;
 
+pub const NUM_AMINO_ACIDS: usize = 20;
+
+/// Wraps angles onto the principal torus interval `[-π, π)`.
 pub fn wrap_torus<const D: usize>(angles: Tensor<D>) -> Tensor<D> {
-    (angles + PI) % (2.0 * PI) - PI
+    let two_pi = 2.0 * PI;
+    let shifted = angles + PI;
+    shifted.clone() - (shifted / two_pi).floor() * two_pi - PI
 }
 
+/// Signed shortest angular difference `left - right` wrapped to `[-π, π)`.
 pub fn angular_difference<const D: usize>(left: Tensor<D>, right: Tensor<D>) -> Tensor<D> {
     wrap_torus(left - right)
 }
 
-pub fn interpolate_torus<const D: usize>(left: Tensor<D>, right: Tensor<D>, t: f64) -> Tensor<D> {
-    wrap_torus(left.clone() + t * angular_difference(left, right))
+/// Geodesic linear interpolation on the torus from `x0` (t=0) to `x1` (t=1).
+pub fn interpolate_torus<const D: usize>(x0: Tensor<D>, x1: Tensor<D>, t: f64) -> Tensor<D> {
+    wrap_torus(x0.clone() + t * angular_difference(x1, x0))
 }
 
+/// Per-sample geodesic interpolation from `x0` to `x1` with broadcastable `t`.
+pub fn interpolate_torus_tensor<const D: usize>(
+    x0: Tensor<D>,
+    x1: Tensor<D>,
+    t: Tensor<D>,
+) -> Tensor<D> {
+    wrap_torus(x0.clone() + t * angular_difference(x1, x0))
+}
+
+/// Target tangent velocity from `x0` toward `x1` along the shortest torus geodesic.
 #[inline(always)]
-pub fn target_velocity<const D: usize>(left: Tensor<D>, right: Tensor<D>) -> Tensor<D> {
-    angular_difference(left, right)
+pub fn target_velocity<const D: usize>(x0: Tensor<D>, x1: Tensor<D>) -> Tensor<D> {
+    angular_difference(x1, x0)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AminoAcid {
     Ala = 0,
     Arg = 1,
@@ -44,6 +61,51 @@ pub enum AminoAcid {
     Unknown = 20,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RamaClass {
+    General,
+    Glycine,
+    Proline,
+    PreProline,
+}
+
+impl AminoAcid {
+    pub fn from_index(idx: usize) -> Self {
+        match idx {
+            0 => Self::Ala,
+            1 => Self::Arg,
+            2 => Self::Asn,
+            3 => Self::Asp,
+            4 => Self::Cys,
+            5 => Self::Gln,
+            6 => Self::Glu,
+            7 => Self::Gly,
+            8 => Self::His,
+            9 => Self::Ile,
+            10 => Self::Leu,
+            11 => Self::Lys,
+            12 => Self::Met,
+            13 => Self::Phe,
+            14 => Self::Pro,
+            15 => Self::Ser,
+            16 => Self::Thr,
+            17 => Self::Trp,
+            18 => Self::Tyr,
+            19 => Self::Val,
+            _ => Self::Unknown,
+        }
+    }
+
+    pub fn rama_class(self, next: Option<AminoAcid>) -> RamaClass {
+        match self {
+            Self::Gly => RamaClass::Glycine,
+            Self::Pro => RamaClass::Proline,
+            _ if next == Some(Self::Pro) => RamaClass::PreProline,
+            _ => RamaClass::General,
+        }
+    }
+}
+
 pub const L_N_CA: f32 = 1.458_f32;
 pub const L_CA_C: f32 = 1.525_f32;
 pub const L_C_N: f32 = 1.329_f32;
@@ -51,4 +113,3 @@ pub const L_C_N: f32 = 1.329_f32;
 pub const THETA_N_CA_C: f32 = 111.2_f32.to_radians();
 pub const THETA_CA_C_N: f32 = 116.2_f32.to_radians();
 pub const THETA_C_N_CA: f32 = 121.7_f32.to_radians();
-

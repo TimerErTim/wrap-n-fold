@@ -1,51 +1,359 @@
-use std::ops::Mul;
+use burn::{
+    Tensor,
+    module::Module,
+    nn::{
+        Dropout, DropoutConfig, Gelu, LayerNorm, LayerNormConfig, Linear, LinearConfig,
+    },
+    tensor::{Bool, Device, Int, activation::softmax, s},
+};
 
-use burn::{Tensor, module::Module, tensor::{Device, Int}};
+use crate::{
+    config::WrapnfoldModelConfig,
+    domain::{NUM_AMINO_ACIDS, interpolate_torus},
+    proteinchains::{AminoAcidDistribution, DihedralAngleChain, DihedralSincosChain},
+};
 
-use crate::{domain::AminoAcid, proteinchains::{AminoAcidDistribution, DihedralAngleChain, DihedralSincosChain}};
+const INPUT_DIM: usize = 4 + 4 + NUM_AMINO_ACIDS;
+const OUTPUT_DIM: usize = 4;
 
+#[derive(Debug, Module)]
+struct MultiHeadSelfAttention {
+    q_proj: Linear,
+    k_proj: Linear,
+    v_proj: Linear,
+    out_proj: Linear,
+    dropout: Dropout,
+    num_heads: usize,
+    head_dim: usize,
+}
+
+impl MultiHeadSelfAttention {
+    fn new(d_model: usize, num_heads: usize, dropout: f64, device: &Device) -> Self {
+        assert!(
+            d_model.is_multiple_of(num_heads),
+            "d_model ({d_model}) must be divisible by num_heads ({num_heads})"
+        );
+        Self {
+            q_proj: LinearConfig::new(d_model, d_model).init(device),
+            k_proj: LinearConfig::new(d_model, d_model).init(device),
+            v_proj: LinearConfig::new(d_model, d_model).init(device),
+            out_proj: LinearConfig::new(d_model, d_model).init(device),
+            dropout: DropoutConfig::new(dropout).init(),
+            num_heads,
+            head_dim: d_model / num_heads,
+        }
+    }
+
+    fn forward(&self, x: Tensor<3>, key_padding_mask: Option<&Tensor<2, Bool>>) -> Tensor<3> {
+        let [b, l, d] = x.dims();
+        let scale = (self.head_dim as f64).sqrt();
+
+        let q = self
+            .q_proj
+            .forward(x.clone())
+            .reshape([b, l, self.num_heads, self.head_dim])
+            .swap_dims(1, 2);
+        let k = self
+            .k_proj
+            .forward(x.clone())
+            .reshape([b, l, self.num_heads, self.head_dim])
+            .swap_dims(1, 2);
+        let v = self
+            .v_proj
+            .forward(x)
+            .reshape([b, l, self.num_heads, self.head_dim])
+            .swap_dims(1, 2);
+
+        let mut scores = q.matmul(k.transpose()) / scale;
+
+        if let Some(valid_mask) = key_padding_mask {
+            let pad_mask = valid_mask
+                .clone()
+                .bool_not()
+                .unsqueeze_dim::<3>(1)
+                .unsqueeze_dim::<4>(2)
+                .repeat_dim(1, self.num_heads)
+                .repeat_dim(2, l);
+            scores = scores.mask_fill(pad_mask, -1e9);
+        }
+
+        let attn = self.dropout.forward(softmax(scores, 3));
+        let out = attn
+            .matmul(v)
+            .swap_dims(1, 2)
+            .reshape([b, l, d]);
+        self.out_proj.forward(out)
+    }
+}
+
+#[derive(Debug, Module)]
+struct TransformerBlock {
+    norm1: LayerNorm,
+    attn: MultiHeadSelfAttention,
+    norm2: LayerNorm,
+    ff1: Linear,
+    ff2: Linear,
+    dropout: Dropout,
+    activation: Gelu,
+}
+
+impl TransformerBlock {
+    fn new(d_model: usize, num_heads: usize, d_ff: usize, dropout: f64, device: &Device) -> Self {
+        Self {
+            norm1: LayerNormConfig::new(d_model).init(device),
+            attn: MultiHeadSelfAttention::new(d_model, num_heads, dropout, device),
+            norm2: LayerNormConfig::new(d_model).init(device),
+            ff1: LinearConfig::new(d_model, d_ff).init(device),
+            ff2: LinearConfig::new(d_ff, d_model).init(device),
+            dropout: DropoutConfig::new(dropout).init(),
+            activation: Gelu::new(),
+        }
+    }
+
+    fn forward(&self, x: Tensor<3>, key_padding_mask: Option<&Tensor<2, Bool>>) -> Tensor<3> {
+        let h = self.attn.forward(self.norm1.forward(x.clone()), key_padding_mask);
+        let x = x + self.dropout.forward(h);
+        let ff = self
+            .ff2
+            .forward(self.dropout.forward(self.activation.forward(self.ff1.forward(self.norm2.forward(x.clone())))));
+        x + self.dropout.forward(ff)
+    }
+}
 
 #[derive(Debug, Module)]
 pub struct WrapnfoldModel {
+    input_proj: Linear,
+    time_proj1: Linear,
+    time_proj2: Linear,
+    scale_proj: Linear,
+    blocks: Vec<TransformerBlock>,
+    out_norm: LayerNorm,
+    out_proj: Linear,
+    activation: Gelu,
+    #[module(skip)]
+    d_model: usize,
+    #[module(skip)]
+    cfg_dropout_prob: f64,
     #[module(skip)]
     device: Device,
 }
 
 impl WrapnfoldModel {
+    /// Coarse-to-fine downsampling factors; multiplied total is 16 (`L/16 -> L/4 -> L/1`).
     pub const GOARSITY_FACTORS: [usize; 3] = [4, 4, 1];
 
-    pub fn new(device: &Device) -> Self {
+    /// Ordered refinement scales from coarsest to finest: `[16, 4, 1]`.
+    pub fn coarsity_schedule() -> [usize; 3] {
+        let total: usize = Self::GOARSITY_FACTORS.iter().product();
+        let mut scales = [1usize; 3];
+        let mut current = total;
+        for (i, slot) in scales.iter_mut().enumerate() {
+            *slot = current;
+            current /= Self::GOARSITY_FACTORS[i];
+        }
+        scales
+    }
+
+    pub fn new(config: &WrapnfoldModelConfig, device: &Device) -> Self {
+        let d = config.d_model;
+        let blocks = (0..config.num_layers)
+            .map(|_| {
+                TransformerBlock::new(d, config.num_heads, config.d_ff, config.dropout, device)
+            })
+            .collect();
+
         Self {
+            input_proj: LinearConfig::new(INPUT_DIM, d).init(device),
+            time_proj1: LinearConfig::new(d, d).init(device),
+            time_proj2: LinearConfig::new(d, d).init(device),
+            scale_proj: LinearConfig::new(1, d).init(device),
+            blocks,
+            out_norm: LayerNormConfig::new(d).init(device),
+            out_proj: LinearConfig::new(d, OUTPUT_DIM).init(device),
+            activation: Gelu::new(),
+            d_model: d,
+            cfg_dropout_prob: config.cfg_dropout_prob,
             device: device.clone(),
         }
     }
 
-    pub fn step(&self, noised: DihedralSincosChain, previous: DihedralSincosChain, amino_acid_distribution: &AminoAcidDistribution, t: Tensor<1>, k: Tensor<1, Int>) -> DihedralAngleChain {
-        unimplemented!()
+    pub fn cfg_dropout_prob(&self) -> f64 {
+        self.cfg_dropout_prob
     }
 
-    pub fn run(&self, amino_acid_distribution: &AminoAcidDistribution, steps: usize) -> DihedralAngleChain {
-        let d_t = Tensor::from_data([1.0 / (steps as f64)], &self.device);
-        
-        let mut current_goarsity = Self::GOARSITY_FACTORS.clone().into_iter().reduce(Mul::mul).unwrap();
-        
-        let mut previous = DihedralAngleChain::zeroes(amino_acid_distribution.batch_size(), amino_acid_distribution.chain_length() / current_goarsity, &self.device);
-        for k in Self::GOARSITY_FACTORS.iter().rev() {
-            let downsampled_amino_acid_distribution = amino_acid_distribution.clone().downsample(current_goarsity as u32);
-            let current_goarsity_tensor = Tensor::from_data([current_goarsity as i32], &self.device);
-            
-            let mut noised = DihedralAngleChain::random_uniform(amino_acid_distribution.batch_size(), amino_acid_distribution.chain_length() / current_goarsity, &self.device);
-            let previous_sincos = previous.sincos();
-            // Refine this layers random noise
-            for i in 0..steps {
-                let t = d_t.clone() * i as f64;
-                noised = self.step(noised.sincos(), previous_sincos.clone(), &downsampled_amino_acid_distribution, t, current_goarsity_tensor.clone());
-            }
+    /// Predicts denoised `x_1` backbone torsion angles given noised `x_t`, coarser `previous`,
+    /// amino acid distribution, timestep `t ∈ [0, 1]`, and coarsity scale `k`.
+    pub fn step(
+        &self,
+        noised: DihedralSincosChain,
+        previous: DihedralSincosChain,
+        amino_acid_distribution: &AminoAcidDistribution,
+        t: Tensor<1>,
+        k: Tensor<1, Int>,
+        length_mask: Option<&Tensor<2, Bool>>,
+    ) -> DihedralAngleChain {
+        let [b, l, _] = noised.vectors.dims();
+        let x_in = Tensor::cat(
+            vec![
+                noised.vectors.clone(),
+                previous.vectors,
+                amino_acid_distribution.probabilities.clone(),
+            ],
+            2,
+        );
+        let mut h = self.input_proj.forward(x_in);
 
-            previous = noised.upsample(*k as u32);
-            current_goarsity /= *k;
+        // Positional encoding along sequence dimension
+        let pos = sinusoidal_encoding(l, self.d_model, &self.device).unsqueeze_dim::<3>(0);
+        h = h + pos;
+
+        // Timestep conditioning [B, 1, D]
+        let t_emb = self.time_embedding(t, b).unsqueeze_dim::<3>(1);
+        h = h + t_emb;
+
+        // Log-coarsity conditioning [B, 1, D]
+        let k_feat = (k.float() + 1.0).log().unsqueeze_dim::<2>(1);
+        let k_emb = self.scale_proj.forward(k_feat).unsqueeze_dim::<3>(1);
+        h = h + k_emb;
+
+        for block in &self.blocks {
+            h = block.forward(h, length_mask);
         }
 
-        return previous;
+        let delta = self.out_proj.forward(self.out_norm.forward(h));
+        let pred_vectors = noised.vectors + delta;
+        let out_sincos = DihedralSincosChain {
+            vectors: pred_vectors,
+            goarsity: noised.goarsity,
+            lengths: noised.lengths,
+        };
+        out_sincos.to_angle_chain()
     }
+
+    /// Classifier-free guided prediction step blending unconditional and conditioned predictions.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_cfg(
+        &self,
+        noised: DihedralSincosChain,
+        previous: DihedralSincosChain,
+        amino_acid_distribution: &AminoAcidDistribution,
+        t: Tensor<1>,
+        k: Tensor<1, Int>,
+        length_mask: Option<&Tensor<2, Bool>>,
+        cfg_scale: f64,
+    ) -> DihedralAngleChain {
+        let cond = self.step(
+            noised.clone(),
+            previous.clone(),
+            amino_acid_distribution,
+            t.clone(),
+            k.clone(),
+            length_mask,
+        );
+        if (cfg_scale - 1.0).abs() < 1e-6 {
+            return cond;
+        }
+        let uncond_aa = AminoAcidDistribution::zeros(
+            amino_acid_distribution.batch_size(),
+            amino_acid_distribution.chain_length(),
+            &self.device,
+        );
+        let uncond = self.step(noised, previous, &uncond_aa, t, k, length_mask);
+        let guided = interpolate_torus(uncond.angles, cond.angles, cfg_scale);
+        DihedralAngleChain {
+            angles: guided,
+            goarsity: cond.goarsity,
+            lengths: cond.lengths,
+        }
+    }
+
+    /// Runs coarse-to-fine flow-matching generation across scales `[16, 4, 1]`.
+    pub fn run(
+        &self,
+        amino_acid_distribution: &AminoAcidDistribution,
+        steps: usize,
+        cfg_scale: f64,
+    ) -> DihedralAngleChain {
+        assert!(steps >= 1, "steps must be >= 1");
+        let b = amino_acid_distribution.batch_size();
+        let full_len = amino_acid_distribution.chain_length();
+        let schedule = Self::coarsity_schedule();
+
+        let init_len = full_len.div_ceil(schedule[0]);
+        let mut previous = DihedralAngleChain::zeroes(b, init_len, &self.device);
+
+        for (stage, &scale) in schedule.iter().enumerate() {
+            let stage_len = full_len.div_ceil(scale);
+            let down_aa = amino_acid_distribution.downsample(scale);
+            let prev_aligned = previous.slice_length(stage_len);
+            let previous_sincos = prev_aligned.sincos();
+            let k_tensor = Tensor::<1, Int>::full([b], scale as i64, &self.device);
+
+            let mut x_t = DihedralAngleChain::random_uniform(b, stage_len, &self.device);
+
+            for i in 0..steps {
+                let t_val = i as f64 / steps as f64;
+                let t_tensor = Tensor::<1>::full([b], t_val, &self.device);
+                let x_1_pred = self.step_cfg(
+                    x_t.clone().sincos(),
+                    previous_sincos.clone(),
+                    &down_aa,
+                    t_tensor,
+                    k_tensor.clone(),
+                    None,
+                    cfg_scale,
+                );
+                let remaining = (1.0 - t_val).max(1.0 / steps as f64);
+                let step_frac = (1.0 / steps as f64) / remaining;
+                x_t = DihedralAngleChain {
+                    angles: interpolate_torus(x_t.angles, x_1_pred.angles, step_frac.min(1.0)),
+                    goarsity: x_t.goarsity,
+                    lengths: x_t.lengths,
+                };
+            }
+
+            if stage + 1 < schedule.len() {
+                let next_scale = schedule[stage + 1];
+                let factor = scale / next_scale;
+                previous = x_t.upsample(factor);
+            } else {
+                previous = x_t.slice_length(full_len);
+            }
+        }
+
+        previous
+    }
+
+    fn time_embedding(&self, t: Tensor<1>, batch_size: usize) -> Tensor<2> {
+        let half = self.d_model / 2;
+        let freqs: Vec<f32> = (0..half)
+            .map(|i| (-((i as f32) / (half.max(1) as f32)) * 10_000.0_f32.ln()).exp())
+            .collect();
+        let freq_t = Tensor::<1>::from_data(freqs.as_slice(), &self.device).unsqueeze_dim::<2>(0);
+        let args = t.unsqueeze_dim::<2>(1) * freq_t;
+        let mut emb = Tensor::cat(vec![args.clone().sin(), args.cos()], 1);
+        if emb.dims()[1] < self.d_model {
+            let pad = Tensor::zeros([batch_size, self.d_model - emb.dims()[1]], &self.device);
+            emb = Tensor::cat(vec![emb, pad], 1);
+        } else if emb.dims()[1] > self.d_model {
+            emb = emb.slice(s![.., ..self.d_model]);
+        }
+        let h = self.activation.forward(self.time_proj1.forward(emb));
+        self.time_proj2.forward(h)
+    }
+}
+
+fn sinusoidal_encoding(seq_len: usize, d_model: usize, device: &Device) -> Tensor<2> {
+    let mut data = vec![0.0f32; seq_len * d_model];
+    for pos in 0..seq_len {
+        for i in 0..(d_model / 2) {
+            let div = (10_000.0_f32).powf((2 * i) as f32 / d_model as f32);
+            let angle = pos as f32 / div;
+            data[pos * d_model + 2 * i] = angle.sin();
+            if 2 * i + 1 < d_model {
+                data[pos * d_model + 2 * i + 1] = angle.cos();
+            }
+        }
+    }
+    Tensor::<1>::from_data(data.as_slice(), device).reshape([seq_len, d_model])
 }
