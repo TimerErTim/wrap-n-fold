@@ -10,7 +10,7 @@ cuda = ["burn/cuda", "burn/autotune", "burn/fusion"]
 flex = ["burn/flex", "burn/simd", "burn/x86-v4"]
 
 [dependencies]
-burn = { workspace = true, features = ["autodiff", "train"] }
+burn = { workspace = true, features = ["autodiff", "train", "tui"] }
 wrapnfold-dataload = { path = "../wrapnfold-dataload" }
 wrapnfold-model = { path = "../wrapnfold-model" }
 tboard = { workspace = true }

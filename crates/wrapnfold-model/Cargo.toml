@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 burn = { workspace = true }
+rand = { workspace = true }
 serde = { workspace = true }
 structscope-features = { workspace = true }
 

@@ -209,7 +209,7 @@ fn model_coarsity_schedule_step_cfg_and_run() {
         assert!(approx_eq(*a, *b, 1e-5));
     }
 
-    let generated = model.run(&aa, 2, 1.5);
+    let generated = model.run(&aa, 2, 1.5, 123);
     assert_eq!(generated.angles.dims(), [2, 16, 2]);
     let gvals: Vec<f32> = generated.angles.to_data().try_to_vec().unwrap();
     assert!(gvals.iter().all(|v| v.is_finite()));

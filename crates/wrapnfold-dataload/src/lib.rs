@@ -4,7 +4,7 @@ use burn::{
     data::{
         dataloader::{DataLoader, DataLoaderBuilder, batcher::Batcher},
         dataset::{
-            Dataset, DatasetError, InMemDataset,
+            Dataset, InMemDataset,
             transform::{ComposedDataset, PartialDataset, SelectionDataset, ShuffledDataset},
         },
     },
@@ -194,8 +194,8 @@ pub fn load_train_test_split<P: AsRef<Path>>(
     ratio: f64,
     rng: &mut StdRng,
 ) -> Result<(
-    impl Dataset<LoadedStructure> + use<P>,
-    impl Dataset<LoadedStructure> + use<P>,
+    impl Dataset<Result<LoadedStructure, String>> + use<P>,
+    impl Dataset<Result<LoadedStructure, String>> + use<P>,
 )> {
     let domain_clusters = load_domain_clusters(
         data_folder.as_ref().join("domain-list.txt"),
@@ -229,79 +229,117 @@ pub fn load_train_test_split<P: AsRef<Path>>(
     ))
 }
 
+fn load_structure(
+    item: &DomainListItem,
+    structure_files_dir: &Path,
+) -> Result<LoadedStructure, String> {
+    let path = structure_files_dir.join(&item.label);
+    let structure = structscope_core::parse_str(
+        &std::fs::read_to_string(&path).map_err(|e| e.to_string())?,
+        structscope_core::InputFormat::Pdb,
+        Some(path.display().to_string()),
+        ParseOptions { keep_hetero: false },
+    )
+    .map_err(|e| e.to_string())?;
+
+    let dihedral_backbone = dihedral::backbone_dihedrals(&structure);
+    let by_chain = dihedral_backbone.into_iter().fold(
+        FxHashMap::<String, Vec<ResidueDihedrals>>::default(),
+        |mut acc, item| {
+            acc.entry(item.chain_id.clone()).or_default().push(item);
+            acc
+        },
+    );
+
+    let mut chains = Vec::with_capacity(by_chain.len());
+    for mut chain in by_chain.into_values() {
+        let Some(first) = chain.first() else {
+            continue;
+        };
+        let chain_id = first.chain_id.clone();
+        let found_chain = structure
+            .chains
+            .iter()
+            .find(|c| c.id == chain_id)
+            .ok_or_else(|| format!("Missing chain {chain_id} in {}", item.label))?;
+        chain.sort_by_key(|d| d.seq_number);
+
+        let mut coordinates = Vec::with_capacity(chain.len() * 3);
+        let mut amino_acids = Vec::with_capacity(chain.len());
+        let mut dihedrals = Vec::with_capacity(chain.len());
+        let mut prev_seq: Option<i32> = None;
+
+        for angles in chain {
+            if let Some(prev) = prev_seq
+                && angles.seq_number != prev + 1
+            {
+                return Err(format!(
+                    "Non-continuous sequence index in {} chain {chain_id}: {prev} -> {}",
+                    item.label, angles.seq_number
+                ));
+            }
+            prev_seq = Some(angles.seq_number);
+
+            let found_residue = found_chain
+                .residues
+                .iter()
+                .find(|r| r.seq_number == angles.seq_number)
+                .ok_or_else(|| {
+                    format!(
+                        "Missing residue {} in {} chain {chain_id}",
+                        angles.seq_number, item.label
+                    )
+                })?;
+
+            for atom_name in ["N", "CA", "C"] {
+                let atom = found_residue
+                    .atoms
+                    .iter()
+                    .find(|a| a.name == atom_name)
+                    .ok_or_else(|| {
+                        format!(
+                            "Missing backbone atom {atom_name} at seq {} in {} chain {chain_id}",
+                            angles.seq_number, item.label
+                        )
+                    })?;
+                coordinates.push((atom.x as f32, atom.y as f32, atom.z as f32));
+            }
+            dihedrals.push((
+                angles.phi.unwrap_or(0.0).to_radians() as f32,
+                angles.psi.unwrap_or(0.0).to_radians() as f32,
+            ));
+            amino_acids.push(AminoAcid::from_three_letter(&found_residue.name));
+        }
+
+        chains.push(LoadedChain {
+            chain_id,
+            length: amino_acids.len(),
+            backbone_coordinates: coordinates,
+            amino_acids,
+            backbone_dihedrals: dihedrals,
+        });
+    }
+
+    if chains.is_empty() {
+        return Err(format!("No valid chains in {}", item.label));
+    }
+
+    Ok(LoadedStructure {
+        domain: item.clone(),
+        structure,
+        chains,
+    })
+}
+
 fn map_domain_list_to_loaded(
     dataset: impl Dataset<DomainListItem>,
     structure_files_dir: impl AsRef<Path>,
-) -> impl Dataset<LoadedStructure> {
+) -> impl Dataset<Result<LoadedStructure, String>> {
     let structure_files_dir = structure_files_dir.as_ref().to_path_buf();
+    // Wrap per-item errors as Ok(Err(..)) so the dataloader passes them to the batcher
+    // instead of aborting the epoch on the first invalid PDB file.
     BetterMappedDataset::functional_new(dataset, move |item| {
-        let path = structure_files_dir.join(&item.label);
-        let structure = structscope_core::parse_str(
-            &std::fs::read_to_string(&path).map_err(DatasetError::new)?,
-            structscope_core::InputFormat::Pdb,
-            Some(path.display().to_string()),
-            ParseOptions { keep_hetero: false },
-        )
-        .map_err(DatasetError::new)?;
-
-        let dihedral_backbone = dihedral::backbone_dihedrals(&structure);
-        let by_chain = dihedral_backbone.into_iter().fold(
-            FxHashMap::<String, Vec<ResidueDihedrals>>::default(),
-            |mut acc, item| {
-                acc.entry(item.chain_id.clone()).or_default().push(item);
-                acc
-            },
-        );
-        let chains = by_chain
-            .into_values()
-            .filter_map(|mut chain| {
-                let chain_id = chain.first()?.chain_id.clone();
-                let found_chain = structure.chains.iter().find(|c| c.id == chain_id)?;
-                chain.sort_by_key(|item| item.seq_number);
-                let mut coordinates = Vec::with_capacity(chain.len() * 3);
-                let mut amino_acids = Vec::with_capacity(chain.len());
-                let mut dihedrals = Vec::with_capacity(chain.len());
-
-                for angles in chain {
-                    let Some(found_residue) = found_chain
-                        .residues
-                        .iter()
-                        .find(|r| r.seq_number == angles.seq_number)
-                    else {
-                        continue;
-                    };
-                    let (Some(n), Some(ca), Some(c)) = (
-                        found_residue.atoms.iter().find(|a| a.name == "N"),
-                        found_residue.atoms.iter().find(|a| a.name == "CA"),
-                        found_residue.atoms.iter().find(|a| a.name == "C"),
-                    ) else {
-                        continue;
-                    };
-                    dihedrals.push((
-                        angles.phi.unwrap_or(0.0).to_radians() as f32,
-                        angles.psi.unwrap_or(0.0).to_radians() as f32,
-                    ));
-                    for atom in [n, ca, c] {
-                        coordinates.push((atom.x as f32, atom.y as f32, atom.z as f32));
-                    }
-                    amino_acids.push(AminoAcid::from_three_letter(&found_residue.name));
-                }
-
-                (!amino_acids.is_empty()).then(|| LoadedChain {
-                    chain_id: found_chain.id.clone(),
-                    length: amino_acids.len(),
-                    backbone_coordinates: coordinates,
-                    amino_acids,
-                    backbone_dihedrals: dihedrals,
-                })
-            })
-            .collect::<Vec<_>>();
-
-        Ok(LoadedStructure {
-            domain: item.clone(),
-            structure,
-            chains,
-        })
+        Ok(load_structure(&item, &structure_files_dir))
     })
 }
 
@@ -321,8 +359,12 @@ impl TrainBatcher {
     }
 }
 
-impl Batcher<LoadedStructure, TrainBatch> for TrainBatcher {
-    fn batch(&self, items: Vec<LoadedStructure>, device: &burn::prelude::Device) -> TrainBatch {
+impl Batcher<Result<LoadedStructure, String>, TrainBatch> for TrainBatcher {
+    fn batch(
+        &self,
+        items: Vec<Result<LoadedStructure, String>>,
+        device: &burn::prelude::Device,
+    ) -> TrainBatch {
         let goarsity_levels = WrapnfoldModel::coarsity_schedule();
         let coarsest = goarsity_levels[0];
 
@@ -341,6 +383,9 @@ impl Batcher<LoadedStructure, TrainBatch> for TrainBatcher {
 
         let mut prepared = Vec::with_capacity(items.len());
         for item in &items {
+            let Ok(item) = item else {
+                continue;
+            };
             let Some(chain) = item.chains.first() else {
                 continue;
             };
@@ -514,14 +559,21 @@ impl InferenceBatcher {
     }
 }
 
-impl Batcher<LoadedStructure, InferenceBatch> for InferenceBatcher {
-    fn batch(&self, items: Vec<LoadedStructure>, device: &burn::prelude::Device) -> InferenceBatch {
+impl Batcher<Result<LoadedStructure, String>, InferenceBatch> for InferenceBatcher {
+    fn batch(
+        &self,
+        items: Vec<Result<LoadedStructure, String>>,
+        device: &burn::prelude::Device,
+    ) -> InferenceBatch {
         let mut coords_batch = Vec::with_capacity(items.len());
         let mut dihedrals_batch = Vec::with_capacity(items.len());
         let mut aa_batch = Vec::with_capacity(items.len());
         let mut lengths = Vec::with_capacity(items.len());
 
         for item in &items {
+            let Ok(item) = item else {
+                continue;
+            };
             let Some(chain) = item.chains.first() else {
                 continue;
             };
@@ -552,7 +604,7 @@ impl Batcher<LoadedStructure, InferenceBatch> for InferenceBatcher {
 }
 
 pub fn train_batch_loader(
-    dataset: impl Dataset<LoadedStructure> + 'static,
+    dataset: impl Dataset<Result<LoadedStructure, String>> + 'static,
     seed: u64,
     batch_size: usize,
     max_chain_length: usize,
@@ -568,7 +620,7 @@ pub fn train_batch_loader(
 }
 
 pub fn inference_batch_loader(
-    dataset: impl Dataset<LoadedStructure> + 'static,
+    dataset: impl Dataset<Result<LoadedStructure, String>> + 'static,
     batch_size: usize,
     max_chain_length: usize,
     device: burn::prelude::Device,

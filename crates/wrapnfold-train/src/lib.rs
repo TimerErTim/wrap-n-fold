@@ -31,7 +31,7 @@ use wrapnfold_model::{
     domain::AminoAcid,
     items::{InferenceBatch, TrainBatch},
     loss::compute_loss,
-    metrics::{StructureMetrics, evaluate_structure},
+    metrics::{RamaStats, StructureMetrics, evaluate_structure},
     model::WrapnfoldModel,
     proteinchains::ChainBackboneCoordinates,
 };
@@ -93,6 +93,8 @@ pub struct WrapnfoldLearnerModel {
     #[module(skip)]
     inference_steps: usize,
     #[module(skip)]
+    valid_seed: u64,
+    #[module(skip)]
     step_counter: Arc<AtomicUsize>,
 }
 
@@ -101,6 +103,7 @@ impl WrapnfoldLearnerModel {
         model: WrapnfoldModel,
         loss_config: LossConfig,
         inference_steps: usize,
+        valid_seed: u64,
         step_counter: Arc<AtomicUsize>,
     ) -> Self {
         step_counter.store(model.train_step(), Ordering::Relaxed);
@@ -108,6 +111,7 @@ impl WrapnfoldLearnerModel {
             model,
             loss_config,
             inference_steps,
+            valid_seed,
             step_counter,
         }
     }
@@ -163,7 +167,12 @@ impl InferenceStep for WrapnfoldLearnerModel {
     fn step(&self, batch: Self::Input) -> Self::Output {
         let pred = self
             .model
-            .run(&batch.aa_distr, self.inference_steps.max(1), 1.0)
+            .run(
+                &batch.aa_distr,
+                self.inference_steps.max(1),
+                1.0,
+                self.valid_seed,
+            )
             .slice_length(batch.chain_length);
         let losses = compute_loss(
             &pred,
@@ -173,7 +182,7 @@ impl InferenceStep for WrapnfoldLearnerModel {
             &self.loss_config,
         );
         let structure_metrics =
-            evaluate_first_sample(&pred, &batch.x_angles, &batch.aa_distr, &self.loss_config);
+            evaluate_batch(&pred, &batch.x_angles, &batch.aa_distr, &self.loss_config);
         InferenceStepOutput {
             total_loss: losses.total_loss.mean(),
             geodesic_loss: losses.geodesic_loss.mean(),
@@ -199,6 +208,7 @@ pub fn run_training(config: TrainConfig, device: Device) -> Result<()> {
         model,
         config.loss_config.clone(),
         config.inference_steps,
+        config.seed.wrapping_add(1_000_003),
         step_counter,
     );
     let optim = AdamWConfig::new().init();
@@ -260,78 +270,138 @@ pub fn run_training(config: TrainConfig, device: Device) -> Result<()> {
     Ok(())
 }
 
-fn evaluate_first_sample(
+fn evaluate_batch(
     pred: &wrapnfold_model::proteinchains::DihedralAngleChain,
     target: &wrapnfold_model::proteinchains::DihedralAngleChain,
     aa: &wrapnfold_model::proteinchains::AminoAcidDistribution,
     loss_cfg: &LossConfig,
 ) -> StructureMetrics {
-    let valid_len = target.lengths.first().copied().unwrap_or(0);
+    let [batch_size, seq_len, _] = target.angles.dims();
     let pred_vals: Vec<f32> = pred.angles.to_data().try_to_vec().unwrap_or_default();
     let target_vals: Vec<f32> = target.angles.to_data().try_to_vec().unwrap_or_default();
     let aa_probs: Vec<f32> = aa.probabilities.to_data().try_to_vec().unwrap_or_default();
 
-    let pred_angles: Vec<(f32, f32)> = (0..valid_len)
-        .map(|i| (pred_vals[i * 2], pred_vals[i * 2 + 1]))
-        .collect();
-    let target_angles: Vec<(f32, f32)> = (0..valid_len)
-        .map(|i| (target_vals[i * 2], target_vals[i * 2 + 1]))
-        .collect();
-    let amino_acids: Vec<AminoAcid> = (0..valid_len)
-        .map(|i| {
-            let slice = &aa_probs[i * 20..(i + 1) * 20];
-            let (max_idx, &max_val) = slice
-                .iter()
-                .enumerate()
-                .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
-                .unwrap_or((20, &0.0));
-            if max_val > 0.0 {
-                AminoAcid::from_index(max_idx)
-            } else {
-                AminoAcid::Unknown
-            }
-        })
-        .collect();
-
     let pred_coords_vec: Vec<f32> =
-        ChainBackboneCoordinates::from_torsion_angled_chain(pred.slice_length(valid_len))
+        ChainBackboneCoordinates::from_torsion_angled_chain(pred.clone())
             .coordinates
             .to_data()
             .try_to_vec()
             .unwrap_or_default();
     let target_coords_vec: Vec<f32> =
-        ChainBackboneCoordinates::from_torsion_angled_chain(target.slice_length(valid_len))
+        ChainBackboneCoordinates::from_torsion_angled_chain(target.clone())
             .coordinates
             .to_data()
             .try_to_vec()
             .unwrap_or_default();
 
-    let n_atoms = valid_len * 3;
-    let pred_backbone: Vec<[f32; 3]> = (0..n_atoms)
-        .map(|i| {
-            [
-                pred_coords_vec[i * 3],
-                pred_coords_vec[i * 3 + 1],
-                pred_coords_vec[i * 3 + 2],
-            ]
-        })
-        .collect();
-    let target_backbone: Vec<[f32; 3]> = (0..n_atoms)
-        .map(|i| {
-            [
-                target_coords_vec[i * 3],
-                target_coords_vec[i * 3 + 1],
-                target_coords_vec[i * 3 + 2],
-            ]
-        })
-        .collect();
+    let mut acc = StructureMetrics {
+        ca_rmsd: 0.0,
+        backbone_rmsd: 0.0,
+        tm_score: 0.0,
+        lddt: 0.0,
+        dihedral_mae_deg: 0.0,
+        dihedral_rmse_deg: 0.0,
+        clash_rate: 0.0,
+        ramachandran: RamaStats {
+            favored_pct: 0.0,
+            allowed_pct: 0.0,
+            outlier_pct: 0.0,
+            total: 0,
+            rama_z: 0.0,
+        },
+    };
+    let mut count = 0usize;
 
-    evaluate_structure(
-        &pred_angles,
-        &target_angles,
-        &pred_backbone,
-        &target_backbone,
-        &amino_acids,
-        loss_cfg.clash_threshold,
-    )
+    for b in 0..batch_size {
+        let valid_len = target.lengths.get(b).copied().unwrap_or(0).min(seq_len);
+        if valid_len == 0 {
+            continue;
+        }
+        let ang_base = b * seq_len * 2;
+        let aa_base = b * seq_len * 20;
+        let coord_base = b * seq_len * 3 * 3;
+
+        let pred_angles: Vec<(f32, f32)> = (0..valid_len)
+            .map(|i| (pred_vals[ang_base + i * 2], pred_vals[ang_base + i * 2 + 1]))
+            .collect();
+        let target_angles: Vec<(f32, f32)> = (0..valid_len)
+            .map(|i| (target_vals[ang_base + i * 2], target_vals[ang_base + i * 2 + 1]))
+            .collect();
+        let amino_acids: Vec<AminoAcid> = (0..valid_len)
+            .map(|i| {
+                let start = aa_base + i * 20;
+                let slice = &aa_probs[start..start + 20];
+                let (max_idx, &max_val) = slice
+                    .iter()
+                    .enumerate()
+                    .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
+                    .unwrap_or((20, &0.0));
+                if max_val > 0.0 {
+                    AminoAcid::from_index(max_idx)
+                } else {
+                    AminoAcid::Unknown
+                }
+            })
+            .collect();
+
+        let n_atoms = valid_len * 3;
+        let pred_backbone: Vec<[f32; 3]> = (0..n_atoms)
+            .map(|i| {
+                let idx = coord_base + i * 3;
+                [
+                    pred_coords_vec[idx],
+                    pred_coords_vec[idx + 1],
+                    pred_coords_vec[idx + 2],
+                ]
+            })
+            .collect();
+        let target_backbone: Vec<[f32; 3]> = (0..n_atoms)
+            .map(|i| {
+                let idx = coord_base + i * 3;
+                [
+                    target_coords_vec[idx],
+                    target_coords_vec[idx + 1],
+                    target_coords_vec[idx + 2],
+                ]
+            })
+            .collect();
+
+        let m = evaluate_structure(
+            &pred_angles,
+            &target_angles,
+            &pred_backbone,
+            &target_backbone,
+            &amino_acids,
+            loss_cfg.clash_threshold,
+        );
+        acc.ca_rmsd += m.ca_rmsd;
+        acc.backbone_rmsd += m.backbone_rmsd;
+        acc.tm_score += m.tm_score;
+        acc.lddt += m.lddt;
+        acc.dihedral_mae_deg += m.dihedral_mae_deg;
+        acc.dihedral_rmse_deg += m.dihedral_rmse_deg;
+        acc.clash_rate += m.clash_rate;
+        acc.ramachandran.favored_pct += m.ramachandran.favored_pct;
+        acc.ramachandran.allowed_pct += m.ramachandran.allowed_pct;
+        acc.ramachandran.outlier_pct += m.ramachandran.outlier_pct;
+        acc.ramachandran.total += m.ramachandran.total;
+        acc.ramachandran.rama_z += m.ramachandran.rama_z;
+        count += 1;
+    }
+
+    if count > 0 {
+        let inv = 1.0 / count as f32;
+        acc.ca_rmsd *= inv;
+        acc.backbone_rmsd *= inv;
+        acc.tm_score *= inv;
+        acc.lddt *= inv;
+        acc.dihedral_mae_deg *= inv;
+        acc.dihedral_rmse_deg *= inv;
+        acc.clash_rate *= inv;
+        acc.ramachandran.favored_pct *= inv;
+        acc.ramachandran.allowed_pct *= inv;
+        acc.ramachandran.outlier_pct *= inv;
+        acc.ramachandran.rama_z *= inv;
+    }
+    acc
 }

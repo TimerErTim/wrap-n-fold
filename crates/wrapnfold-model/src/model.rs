@@ -1,3 +1,5 @@
+use std::f32::consts::PI;
+
 use burn::{
     Tensor,
     module::{Module, Param, ParamId},
@@ -6,6 +8,7 @@ use burn::{
     },
     tensor::{Bool, Device, Int, activation::softmax, s},
 };
+use rand::{RngExt, SeedableRng, rngs::StdRng};
 
 use crate::{
     config::WrapnfoldModelConfig,
@@ -276,17 +279,20 @@ impl WrapnfoldModel {
         }
     }
 
-    /// Runs coarse-to-fine flow-matching generation across scales `[16, 4, 1]`.
+    /// Runs coarse-to-fine flow-matching generation across scales `[16, 4, 1]` using `seed`
+    /// for all initial noise sampling.
     pub fn run(
         &self,
         amino_acid_distribution: &AminoAcidDistribution,
         steps: usize,
         cfg_scale: f64,
+        seed: u64,
     ) -> DihedralAngleChain {
         assert!(steps >= 1, "steps must be >= 1");
         let b = amino_acid_distribution.batch_size();
         let full_len = amino_acid_distribution.chain_length();
         let schedule = Self::coarsity_schedule();
+        let mut rng = StdRng::seed_from_u64(seed);
 
         let dev = self.device();
         let init_len = full_len.div_ceil(schedule[0]);
@@ -299,7 +305,14 @@ impl WrapnfoldModel {
             let previous_sincos = prev_aligned.sincos();
             let k_tensor = Tensor::<1, Int>::full([b], scale as i64, &dev);
 
-            let mut x_t = DihedralAngleChain::random_uniform(b, stage_len, &dev);
+            let noise: Vec<Vec<(f32, f32)>> = (0..b)
+                .map(|_| {
+                    (0..stage_len)
+                        .map(|_| (rng.random_range(-PI..PI), rng.random_range(-PI..PI)))
+                        .collect()
+                })
+                .collect();
+            let mut x_t = DihedralAngleChain::from_dihedrals_vec(noise, stage_len, &dev);
 
             for i in 0..steps {
                 let t_val = i as f64 / steps as f64;

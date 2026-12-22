@@ -1,6 +1,8 @@
 use burn::{data::dataloader::batcher::Batcher, tensor::Device};
 use structscope_core::{InputFormat, ParseOptions, parse_str};
-use wrapnfold_dataload::{DomainListItem, InferenceBatcher, LoadedChain, LoadedStructure, TrainBatcher};
+use wrapnfold_dataload::{
+    DomainListItem, InferenceBatcher, LoadedChain, LoadedStructure, TrainBatcher,
+};
 use wrapnfold_model::domain::AminoAcid;
 
 fn make_structure(len: usize) -> LoadedStructure {
@@ -43,7 +45,11 @@ fn train_batcher_uses_variable_batch_length_and_per_sample_coarsity() {
     let dev = Device::flex();
     let max_chain_length = 20;
     let batcher = TrainBatcher::new(7, max_chain_length, 0.0);
-    let items = vec![make_structure(10), make_structure(45)];
+    let items = vec![
+        Ok(make_structure(10)),
+        Err("invalid".to_string()),
+        Ok(make_structure(45)),
+    ];
     let batch = batcher.batch(items, &dev);
 
     assert_eq!(batch.batch_size, 2);
@@ -74,16 +80,23 @@ fn train_batcher_uses_variable_batch_length_and_per_sample_coarsity() {
 fn train_batcher_applies_cfg_dropout_deterministically() {
     let dev = Device::flex();
     let batcher = TrainBatcher::new(42, 32, 1.0);
-    let batch = batcher.batch(vec![make_structure(16)], &dev);
+    let batch = batcher.batch(vec![Ok(make_structure(16))], &dev);
     let probs: Vec<f32> = batch.aa_distr.probabilities.to_data().try_to_vec().unwrap();
     assert!(probs.iter().all(|&p| p == 0.0));
 }
 
 #[test]
-fn inference_batcher_uses_variable_length_without_randomness() {
+fn inference_batcher_uses_variable_length_and_skips_errors() {
     let dev = Device::flex();
     let batcher = InferenceBatcher::new(32);
-    let batch = batcher.batch(vec![make_structure(10), make_structure(24)], &dev);
+    let batch = batcher.batch(
+        vec![
+            Ok(make_structure(10)),
+            Err("gap".to_string()),
+            Ok(make_structure(24)),
+        ],
+        &dev,
+    );
 
     assert_eq!(batch.batch_size, 2);
     assert_eq!(batch.chain_length, 24);
