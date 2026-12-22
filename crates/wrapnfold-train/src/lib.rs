@@ -25,7 +25,10 @@ use burn::{
     train::{
         InferenceStep, Learner, SupervisedTraining, TrainOutput, TrainStep,
         checkpoint::{ComposedCheckpointingStrategy, KeepLastNCheckpoints, MetricCheckpointingStrategy},
-        metric::store::{Aggregate, Direction, Split},
+        metric::{
+            LearningRateMetric,
+            store::{Aggregate, Direction, Split},
+        },
     },
 };
 use rand::{SeedableRng, rngs::StdRng};
@@ -306,6 +309,7 @@ pub fn run_training(config: TrainConfig, device: Device) -> Result<()> {
         .with_default_checkpointers()
         .with_checkpointing_strategy(checkpointing)
         .metric_train_numeric(TotalLossMetric::new())
+        .metric_train_numeric(LearningRateMetric::new())
         .metric_train_numeric(VelocityMseLossMetric::new())
         .metric_train_numeric(GeodesicLossMetric::new())
         .metric_train_numeric(DistogramLossMetric::new())

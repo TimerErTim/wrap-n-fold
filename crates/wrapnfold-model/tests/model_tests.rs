@@ -327,3 +327,45 @@ fn ramachandran_and_structure_metrics_behave_as_expected() {
     assert!(metrics.backbone_rmsd < 1e-3);
     assert!(metrics.ramachandran.favored_pct > 99.0);
 }
+
+#[test]
+fn dihedral_chain_to_pdb_strings_respects_lengths_and_residue_names() {
+    let dev = cpu();
+    let chain = DihedralAngleChain::from_dihedrals_vec(
+        vec![
+            vec![(-1.05, -0.75), (-1.1, -0.7), (-1.0, -0.8)],
+            vec![(-2.1, 2.2), (-2.0, 2.3)],
+        ],
+        4,
+        &dev,
+    );
+    let aa = AminoAcidDistribution::from_vec(
+        vec![
+            vec![AminoAcid::Ala, AminoAcid::Gly, AminoAcid::Val],
+            vec![AminoAcid::Pro, AminoAcid::Ser],
+        ],
+        4,
+        &dev,
+    );
+
+    let pdbs = chain.to_pdb_strings(Some(&aa), 'A');
+    assert_eq!(pdbs.len(), 2);
+
+    let lines0: Vec<&str> = pdbs[0].lines().collect();
+    let atoms0: Vec<&&str> = lines0.iter().filter(|l| l.starts_with("ATOM  ")).collect();
+    assert_eq!(atoms0.len(), 9);
+    assert!(atoms0[0].contains(" N  ") && atoms0[0].contains(" ALA A   1"));
+    assert!(atoms0[3].contains(" N  ") && atoms0[3].contains(" GLY A   2"));
+    assert!(atoms0[7].contains(" CA ") && atoms0[7].contains(" VAL A   3"));
+    assert!(lines0.iter().any(|l| l.starts_with("TER   ") && l.contains("VAL A   3")));
+    assert_eq!(lines0.last().copied(), Some("END"));
+
+    let lines1: Vec<&str> = pdbs[1].lines().collect();
+    let atoms1: Vec<&&str> = lines1.iter().filter(|l| l.starts_with("ATOM  ")).collect();
+    assert_eq!(atoms1.len(), 6);
+    assert!(atoms1[0].contains(" PRO A   1"));
+    assert!(atoms1[3].contains(" SER A   2"));
+
+    let pdbs_default = chain.to_pdb_strings(None, 'B');
+    assert!(pdbs_default[0].lines().next().unwrap().contains(" ALA B   1"));
+}
