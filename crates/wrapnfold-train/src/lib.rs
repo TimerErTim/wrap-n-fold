@@ -36,7 +36,7 @@ use wrapnfold_model::{
     config::{LossConfig, WrapnfoldModelConfig},
     domain::{AminoAcid, implied_clean_angles},
     items::{InferenceBatch, TrainBatch},
-    loss::{compute_flow_loss, compute_loss},
+    loss::{compute_basic_loss, compute_step_loss},
     metrics::{RamaStats, StructureMetrics, evaluate_structure},
     model::WrapnfoldModel,
     proteinchains::{ChainBackboneCoordinates, DihedralAngleChain},
@@ -47,8 +47,8 @@ pub mod metrics;
 
 use logger::TensorboardLogger;
 use metrics::{
-    BackboneRmsdMetric, CaRmsdMetric, ClashLossMetric, ClashRateMetric, DihedralMaeMetric,
-    DihedralRmseMetric, DistogramLossMetric, GeodesicLossMetric, InferenceStepOutput, LddtMetric,
+    AngularMaeMetric, AngularRmseMetric, BackboneRmsdMetric, CaRmsdMetric, ClashLossMetric,
+    ClashRateMetric, DistogramLossMetric, GeodesicLossMetric, InferenceStepOutput, LddtMetric,
     RamaAllowedMetric, RamaFavoredMetric, RamaOutlierMetric, RamaZMetric, TmScoreMetric,
     TotalLossMetric, TrainStepOutput, VelocityMseLossMetric,
 };
@@ -147,17 +147,17 @@ impl TrainStep for WrapnfoldLearnerModel {
             batch.k.int(),
             Some(&batch.length_mask),
         );
-        let implied_x1 = DihedralAngleChain {
-            angles: implied_clean_angles(xt_angles.angles, v_pred.clone(), batch.t),
-            goarsity: xt_angles.goarsity,
-            lengths: xt_angles.lengths,
-        };
-        let losses = compute_flow_loss(
-            &v_pred,
+        let implied_angles = DihedralAngleChain::new(
+            implied_clean_angles(xt_angles.angles, v_pred.angles.clone(), batch.t),
+            &batch.length_mask,
+            xt_angles.goarsity,
+        );
+        let losses = compute_step_loss(
+            &v_pred.angles,
             &batch.target_velocity,
-            &implied_x1,
-            &batch.x_angles,
-            &batch.x_selfdistances,
+            &implied_angles,
+            &batch.target_angles,
+            &batch.target_selfdistance,
             &batch.length_mask,
             &self.loss_config,
         );
@@ -199,17 +199,16 @@ impl InferenceStep for WrapnfoldLearnerModel {
                 self.valid_seed,
             )
             .slice_length(batch.chain_length);
-        let losses = compute_loss(
+        let losses = compute_basic_loss(
             &pred,
-            &batch.x_angles,
-            &batch.x_selfdistances,
+            &batch.target_angles,
+            &batch.target_selfdistance,
             &batch.length_mask,
             &self.loss_config,
         );
         let structure_metrics =
-            evaluate_batch(&pred, &batch.x_angles, &batch.aa_distr, &self.loss_config);
+            evaluate_batch(&pred, &batch.target_angles, &batch.aa_distr, &self.loss_config);
         InferenceStepOutput {
-            total_loss: losses.total_loss.mean(),
             geodesic_loss: losses.geodesic_loss.mean(),
             distogram_loss: losses.distogram_loss.mean(),
             clash_loss: losses.clash_loss.mean(),
@@ -294,7 +293,7 @@ pub fn run_training(config: TrainConfig, device: Device) -> Result<()> {
     let checkpointing = ComposedCheckpointingStrategy::builder()
         .add(KeepLastNCheckpoints::new(2))
         .add(MetricCheckpointingStrategy::new(
-            &TotalLossMetric::new(),
+            &GeodesicLossMetric::new(),
             Aggregate::Mean,
             Direction::Lowest,
             Split::Valid,
@@ -311,7 +310,6 @@ pub fn run_training(config: TrainConfig, device: Device) -> Result<()> {
         .metric_train_numeric(GeodesicLossMetric::new())
         .metric_train_numeric(DistogramLossMetric::new())
         .metric_train_numeric(ClashLossMetric::new())
-        .metric_valid_numeric(TotalLossMetric::new())
         .metric_valid_numeric(GeodesicLossMetric::new())
         .metric_valid_numeric(DistogramLossMetric::new())
         .metric_valid_numeric(ClashLossMetric::new())
@@ -319,8 +317,8 @@ pub fn run_training(config: TrainConfig, device: Device) -> Result<()> {
         .metric_valid_numeric(BackboneRmsdMetric::new())
         .metric_valid_numeric(TmScoreMetric::new())
         .metric_valid_numeric(LddtMetric::new())
-        .metric_valid_numeric(DihedralMaeMetric::new())
-        .metric_valid_numeric(DihedralRmseMetric::new())
+        .metric_valid_numeric(AngularMaeMetric::new())
+        .metric_valid_numeric(AngularRmseMetric::new())
         .metric_valid_numeric(ClashRateMetric::new())
         .metric_valid_numeric(RamaFavoredMetric::new())
         .metric_valid_numeric(RamaAllowedMetric::new())
@@ -370,8 +368,8 @@ fn evaluate_batch(
         backbone_rmsd: 0.0,
         tm_score: 0.0,
         lddt: 0.0,
-        dihedral_mae_deg: 0.0,
-        dihedral_rmse_deg: 0.0,
+        angular_mae_deg: 0.0,
+        angular_rmse_deg: 0.0,
         clash_rate: 0.0,
         ramachandran: RamaStats {
             favored_pct: 0.0,
@@ -449,8 +447,8 @@ fn evaluate_batch(
         acc.backbone_rmsd += m.backbone_rmsd;
         acc.tm_score += m.tm_score;
         acc.lddt += m.lddt;
-        acc.dihedral_mae_deg += m.dihedral_mae_deg;
-        acc.dihedral_rmse_deg += m.dihedral_rmse_deg;
+        acc.angular_mae_deg += m.angular_mae_deg;
+        acc.angular_rmse_deg += m.angular_rmse_deg;
         acc.clash_rate += m.clash_rate;
         acc.ramachandran.favored_pct += m.ramachandran.favored_pct;
         acc.ramachandran.allowed_pct += m.ramachandran.allowed_pct;
@@ -466,8 +464,8 @@ fn evaluate_batch(
         acc.backbone_rmsd *= inv;
         acc.tm_score *= inv;
         acc.lddt *= inv;
-        acc.dihedral_mae_deg *= inv;
-        acc.dihedral_rmse_deg *= inv;
+        acc.angular_mae_deg *= inv;
+        acc.angular_rmse_deg *= inv;
         acc.clash_rate *= inv;
         acc.ramachandran.favored_pct *= inv;
         acc.ramachandran.allowed_pct *= inv;

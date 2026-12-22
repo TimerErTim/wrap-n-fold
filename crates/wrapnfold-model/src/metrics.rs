@@ -21,8 +21,8 @@ pub struct StructureMetrics {
     pub backbone_rmsd: f32,
     pub tm_score: f32,
     pub lddt: f32,
-    pub dihedral_mae_deg: f32,
-    pub dihedral_rmse_deg: f32,
+    pub angular_mae_deg: f32,
+    pub angular_rmse_deg: f32,
     pub clash_rate: f32,
     pub ramachandran: RamaStats,
 }
@@ -134,7 +134,7 @@ pub fn ramachandran_stats(angles: &[(f32, f32)], aa: &[AminoAcid]) -> RamaStats 
     }
 }
 
-pub fn dihedral_mae_rmse_deg(pred: &[(f32, f32)], target: &[(f32, f32)]) -> (f32, f32) {
+pub fn angular_mae_rmse_deg(pred: &[(f32, f32)], target: &[(f32, f32)]) -> (f32, f32) {
     let n = pred.len().min(target.len());
     if n == 0 {
         return (0.0, 0.0);
@@ -453,15 +453,15 @@ pub fn evaluate_structure(
 ) -> StructureMetrics {
     let pred_ca: Vec<[f32; 3]> = pred_backbone.iter().skip(1).step_by(3).copied().collect();
     let target_ca: Vec<[f32; 3]> = target_backbone.iter().skip(1).step_by(3).copied().collect();
-    let (dihedral_mae_deg, dihedral_rmse_deg) = dihedral_mae_rmse_deg(pred_angles, target_angles);
+    let (angular_mae_deg, angular_rmse_deg) = angular_mae_rmse_deg(pred_angles, target_angles);
 
     StructureMetrics {
         ca_rmsd: kabsch_rmsd(&pred_ca, &target_ca),
         backbone_rmsd: kabsch_rmsd(pred_backbone, target_backbone),
         tm_score: tm_score(&pred_ca, &target_ca),
         lddt: lddt_score(&pred_ca, &target_ca, 15.0),
-        dihedral_mae_deg,
-        dihedral_rmse_deg,
+        angular_mae_deg,
+        angular_rmse_deg,
         clash_rate: clash_rate(pred_backbone, clash_threshold),
         ramachandran: ramachandran_stats(pred_angles, amino_acids),
     }

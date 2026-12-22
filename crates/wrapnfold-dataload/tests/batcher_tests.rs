@@ -45,11 +45,7 @@ fn train_batcher_pads_to_exact_chain_length_with_per_sample_coarsity() {
     let dev = Device::flex();
     let chain_length = 20;
     let batcher = TrainBatcher::new(7, chain_length, 0.0, 0.1);
-    let items = vec![
-        Ok(make_structure(10)),
-        Err(String::from("invalid")),
-        Ok(make_structure(45)),
-    ];
+    let items = vec![make_structure(10), make_structure(45)];
     let batch = batcher.batch(items, &dev);
 
     assert_eq!(batch.batch_size, 2);
@@ -57,10 +53,10 @@ fn train_batcher_pads_to_exact_chain_length_with_per_sample_coarsity() {
     assert_eq!(batch.chain_length, chain_length);
     assert_eq!(batch.x_t.vectors.dims(), [2, chain_length, 4]);
     assert_eq!(batch.x_k_pred.vectors.dims(), [2, chain_length, 4]);
-    assert_eq!(batch.x_angles.angles.dims(), [2, chain_length, 2]);
+    assert_eq!(batch.target_angles.angles.dims(), [2, chain_length, 2]);
     assert_eq!(batch.target_velocity.dims(), [2, chain_length, 2]);
     assert_eq!(
-        batch.x_selfdistances.distances.dims(),
+        batch.target_selfdistance.distances.dims(),
         [2, chain_length * 3, chain_length * 3]
     );
     assert_eq!(batch.aa_distr.probabilities.dims(), [2, chain_length, 20]);
@@ -73,29 +69,22 @@ fn train_batcher_pads_to_exact_chain_length_with_per_sample_coarsity() {
 fn train_batcher_applies_cfg_dropout_deterministically() {
     let dev = Device::flex();
     let batcher = TrainBatcher::new(42, 32, 1.0, 0.0);
-    let batch = batcher.batch(vec![Ok(make_structure(16))], &dev);
+    let batch = batcher.batch(vec![make_structure(16)], &dev);
     let probs: Vec<f32> = batch.aa_distr.probabilities.to_data().try_to_vec().unwrap();
     assert!(probs.iter().all(|&p| p == 0.0));
 }
 
 #[test]
-fn inference_batcher_pads_to_fixed_length_and_skips_errors() {
+fn inference_batcher_pads_to_fixed_length() {
     let dev = Device::flex();
     let batcher = InferenceBatcher::new(32);
-    let batch = batcher.batch(
-        vec![
-            Ok(make_structure(10)),
-            Err("gap".to_string()),
-            Ok(make_structure(24)),
-        ],
-        &dev,
-    );
+    let batch = batcher.batch(vec![make_structure(10), make_structure(24)], &dev);
 
     assert_eq!(batch.batch_size, 2);
     assert_eq!(batch.chain_length, 32);
     assert_eq!(batch.aa_distr.probabilities.dims(), [2, 32, 20]);
-    assert_eq!(batch.x_angles.angles.dims(), [2, 32, 2]);
-    assert_eq!(batch.x_selfdistances.distances.dims(), [2, 96, 96]);
+    assert_eq!(batch.target_angles.angles.dims(), [2, 32, 2]);
+    assert_eq!(batch.target_selfdistance.distances.dims(), [2, 96, 96]);
     assert_eq!(batch.length_mask.dims(), [2, 32]);
 }
 

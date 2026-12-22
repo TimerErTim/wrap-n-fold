@@ -6,16 +6,6 @@ rust = "nightly"
 TENSORBOARD_LOG_DIR = "{{ config_root }}/out/tensorboard-logs"
 DATA_DIR = "{{ config_root }}/data"
 
-[tasks."build"]
-description = "Build all workspace crates with CUDA support in release mode"
-dir = "{{ config_root }}"
-run = "cargo build --release --workspace --features wrapnfold-train/cuda"
-
-[tasks."build:cpu"]
-description = "Build all workspace crates with default CPU backend in release mode"
-dir = "{{ config_root }}"
-run = "cargo build --release --workspace"
-
 [tasks."prepare:dataset"]
 description = "Prepare the dataset for training by downloading and extracting"
 dir = "{{ config_root }}"
@@ -30,11 +20,6 @@ tar -xzf - -C {{ env.DATA_DIR }}/cath-dataset-nonredundant-S40 --strip-component
 """
 
 [tasks."test"]
-description = "Run workspace tests"
-dir = "{{ config_root }}"
-run = "cargo test --workspace"
-
-[tasks."test:release"]
 description = "Run workspace tests in release mode"
 dir = "{{ config_root }}"
 run = "cargo test --release --workspace"

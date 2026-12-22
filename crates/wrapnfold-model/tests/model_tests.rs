@@ -7,9 +7,9 @@ use wrapnfold_model::{
         AminoAcid, L_C_N, L_CA_C, L_N_CA, NUM_AMINO_ACIDS, angular_difference,
         implied_clean_angles, interpolate_torus, target_velocity, wrap_torus,
     },
-    loss::{compute_flow_loss, compute_loss},
+    loss::{compute_basic_loss, compute_step_loss},
     metrics::{
-        RamachandranClass, clash_rate, classify_ramachandran, dihedral_mae_rmse_deg,
+        RamachandranClass, angular_mae_rmse_deg, clash_rate, classify_ramachandran,
         evaluate_structure, kabsch_rmsd, lddt_score, ramachandran_stats, tm_score,
     },
     model::WrapnfoldModel,
@@ -192,7 +192,7 @@ fn loss_ignores_padded_residues_and_is_zero_on_exact_match() {
     let target_dist = ChainBackboneCoordinates::from_torsion_angled_chain(target.clone())
         .pairwise_distances();
 
-    let losses = compute_loss(&pred_noisy_pad, &target, &target_dist, &mask, &cfg);
+    let losses = compute_basic_loss(&pred_noisy_pad, &target, &target_dist, &mask, &cfg);
     let geo: Vec<f32> = losses.geodesic_loss.to_data().try_to_vec().unwrap();
     let disto: Vec<f32> = losses.distogram_loss.to_data().try_to_vec().unwrap();
     assert!(geo[0] < 1e-6, "geodesic loss leaked padding: {}", geo[0]);
@@ -203,12 +203,20 @@ fn loss_ignores_padded_residues_and_is_zero_on_exact_match() {
     let vel = target_velocity(x0.clone(), target.angles.clone());
     let xt = wrap_torus(x0 + vel.clone() * 0.4);
     let t = Tensor::<1>::from_floats([0.4], &dev);
-    let implied = DihedralAngleChain {
+    let implied_angles = DihedralAngleChain {
         angles: implied_clean_angles(xt, vel.clone(), t),
         goarsity: target.goarsity.clone(),
         lengths: target.lengths.clone(),
     };
-    let flow = compute_flow_loss(&vel, &vel, &implied, &target, &target_dist, &mask, &cfg);
+    let flow = compute_step_loss(
+        &vel,
+        &vel,
+        &implied_angles,
+        &target,
+        &target_dist,
+        &mask,
+        &cfg,
+    );
     let vmse: Vec<f32> = flow.velocity_mse_loss.to_data().try_to_vec().unwrap();
     let ftotal: Vec<f32> = flow.total_loss.to_data().try_to_vec().unwrap();
     assert!(vmse[0] < 1e-6, "velocity MSE should be 0, got {}", vmse[0]);
@@ -240,11 +248,12 @@ fn model_coarsity_schedule_step_cfg_and_run() {
     let mask = lengths_to_mask(&[16, 12], 16, &dev);
 
     let cond = model.step(noised.clone(), prev.clone(), &aa, t.clone(), k.clone(), Some(&mask));
-    assert_eq!(cond.dims(), [2, 16, 2]);
+    assert_eq!(cond.angles.dims(), [2, 16, 2]);
+    assert_eq!(cond.lengths, vec![16, 12]);
 
     let cfg1 = model.step_cfg(noised, prev, &aa, t, k, Some(&mask), 1.0);
-    let c1: Vec<f32> = cond.to_data().try_to_vec().unwrap();
-    let c2: Vec<f32> = cfg1.to_data().try_to_vec().unwrap();
+    let c1: Vec<f32> = cond.angles.to_data().try_to_vec().unwrap();
+    let c2: Vec<f32> = cfg1.angles.to_data().try_to_vec().unwrap();
     for (a, b) in c1.iter().zip(c2.iter()) {
         assert!(approx_eq(*a, *b, 1e-5));
     }
@@ -303,7 +312,7 @@ fn ramachandran_and_structure_metrics_behave_as_expected() {
         .collect();
     assert!(tm_score(&perturbed, &target) < tm_score(&rotated, &target));
 
-    let (mae, rmse) = dihedral_mae_rmse_deg(
+    let (mae, rmse) = angular_mae_rmse_deg(
         &[(179.0f32.to_radians(), 0.0)],
         &[(-179.0f32.to_radians(), 0.0)],
     );

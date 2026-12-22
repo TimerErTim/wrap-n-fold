@@ -12,7 +12,15 @@ use crate::{
     },
 };
 
-/// Per-sample losses shaped `[B]`.
+/// Per-sample basic losses shaped `[B]`, without velocity MSE or total loss.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BasicLossMetrics {
+    pub geodesic_loss: Tensor<1>,
+    pub distogram_loss: Tensor<1>,
+    pub clash_loss: Tensor<1>,
+}
+
+/// Per-sample step losses shaped `[B]`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LossMetrics {
     pub velocity_mse_loss: Tensor<1>,
@@ -22,19 +30,28 @@ pub struct LossMetrics {
     pub total_loss: Tensor<1>,
 }
 
-/// Computes velocity MSE loss against `target_velocity` plus endpoint losses on implied `x_1`.
-pub fn compute_flow_loss(
+/// Computes velocity MSE loss against `target_velocity` plus endpoint losses on `implied_angles`.
+pub fn compute_step_loss(
     pred_velocity: &Tensor<3>,
     target_velocity: &Tensor<3>,
-    implied_x1: &DihedralAngleChain,
+    implied_angles: &DihedralAngleChain,
     target_angles: &DihedralAngleChain,
     target_distances: &ChainBackboneDistances,
     length_mask: &Tensor<2, Bool>,
     cfg: &LossConfig,
 ) -> LossMetrics {
     let velocity_mse_loss = compute_velocity_mse_loss(pred_velocity, target_velocity, length_mask);
-    let endpoint = compute_loss(implied_x1, target_angles, target_distances, length_mask, cfg);
-    let total_loss = velocity_mse_loss.clone() + endpoint.total_loss;
+    let endpoint = compute_basic_loss(
+        implied_angles,
+        target_angles,
+        target_distances,
+        length_mask,
+        cfg,
+    );
+    let total_loss = velocity_mse_loss.clone()
+        + endpoint.geodesic_loss.clone() * cfg.geodesic_lambda
+        + endpoint.distogram_loss.clone() * cfg.distogram_lambda
+        + endpoint.clash_loss.clone() * cfg.clash_lambda;
     LossMetrics {
         velocity_mse_loss,
         geodesic_loss: endpoint.geodesic_loss,
@@ -59,33 +76,23 @@ pub fn compute_velocity_mse_loss(
     (sq_err * mask_f).sum_dim(1).squeeze_dim::<1>(1) / count
 }
 
-pub fn compute_loss(
+pub fn compute_basic_loss(
     prediction: &DihedralAngleChain,
     target_angles: &DihedralAngleChain,
     target_distances: &ChainBackboneDistances,
     length_mask: &Tensor<2, Bool>,
     cfg: &LossConfig,
-) -> LossMetrics {
+) -> BasicLossMetrics {
     let geodesic_loss = compute_geodesic_loss(prediction, target_angles, length_mask, cfg);
     let pred_coords = ChainBackboneCoordinates::from_torsion_angled_chain(prediction.clone());
     let pred_distances = pred_coords.pairwise_distances();
     let distogram_loss =
         compute_distogram_loss_from_distances(&pred_distances, target_distances, length_mask, cfg);
-    let clash_loss = if cfg.clash_lambda > 0.0 {
-        compute_clash_loss_from_distances(&pred_distances, length_mask, cfg)
-    } else {
-        Tensor::zeros_like(&geodesic_loss)
-    };
-    let velocity_mse_loss = Tensor::zeros_like(&geodesic_loss);
-    let total_loss = geodesic_loss.clone() * cfg.geodesic_lambda
-        + distogram_loss.clone() * cfg.distogram_lambda
-        + clash_loss.clone() * cfg.clash_lambda;
-    LossMetrics {
-        velocity_mse_loss,
+    let clash_loss = compute_clash_loss_from_distances(&pred_distances, length_mask, cfg);
+    BasicLossMetrics {
         geodesic_loss,
         distogram_loss,
         clash_loss,
-        total_loss,
     }
 }
 

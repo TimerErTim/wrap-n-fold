@@ -6,13 +6,13 @@ use burn::{
     nn::{
         Dropout, DropoutConfig, Gelu, LayerNorm, LayerNormConfig, Linear, LinearConfig,
     },
-    tensor::{Bool, Device, Int, activation::softmax, s},
+    tensor::{Bool, Device, Int, TensorData, activation::softmax, s},
 };
 use rand::{RngExt, SeedableRng, rngs::StdRng};
 
 use crate::{
     config::WrapnfoldModelConfig,
-    domain::{NUM_AMINO_ACIDS, wrap_torus},
+    domain::NUM_AMINO_ACIDS,
     proteinchains::{
         AminoAcidDistribution, DihedralAngleChain, DihedralSincosChain, lengths_tensor_to_mask,
     },
@@ -195,8 +195,9 @@ impl WrapnfoldModel {
         val
     }
 
-    /// Predicts unconstrained angular flow velocity `v_θ ∈ ℝ^[B, L, 2]` given noised `x_t`,
-    /// coarser `previous`, amino acid distribution, timestep `t ∈ [0, 1]`, and coarsity scale `k`.
+    /// Predicts wrapped angular flow velocity `v_θ ∈ [-π, π)` as a `DihedralAngleChain`
+    /// given noised `x_t`, coarser `previous`, amino acid distribution, timestep `t ∈ [0, 1]`,
+    /// and coarsity scale `k`.
     pub fn step(
         &self,
         noised: DihedralSincosChain,
@@ -205,7 +206,7 @@ impl WrapnfoldModel {
         t: Tensor<1>,
         k: Tensor<1, Int>,
         length_mask: Option<&Tensor<2, Bool>>,
-    ) -> Tensor<3> {
+    ) -> DihedralAngleChain {
         let [b, l, _] = noised.vectors.dims();
         let x_in = Tensor::cat(
             vec![
@@ -226,7 +227,7 @@ impl WrapnfoldModel {
         h = h + t_emb;
 
         // Log-coarsity conditioning [B, 1, D]
-        let k_feat = (k.float() + 1.0).log().unsqueeze_dim::<2>(1);
+        let k_feat = (k.clone().float() + 1.0).log().unsqueeze_dim::<2>(1);
         let k_emb = self.scale_proj.forward(k_feat).unsqueeze_dim::<3>(1);
         h = h + k_emb;
 
@@ -234,7 +235,19 @@ impl WrapnfoldModel {
             h = block.forward(h, length_mask);
         }
 
-        self.out_proj.forward(self.out_norm.forward(h))
+        let out = self.out_proj.forward(self.out_norm.forward(h));
+        let owned_mask;
+        let mask_ref = match length_mask {
+            Some(m) => m,
+            None => {
+                owned_mask = Tensor::<2, Bool>::from_data(
+                    TensorData::new(vec![true; b * l], [b, l]),
+                    &self.device(),
+                );
+                &owned_mask
+            }
+        };
+        DihedralAngleChain::new(out, mask_ref, k)
     }
 
     /// Classifier-free guided velocity step blending unconditional and conditioned predictions
@@ -249,7 +262,8 @@ impl WrapnfoldModel {
         k: Tensor<1, Int>,
         length_mask: Option<&Tensor<2, Bool>>,
         cfg_scale: f64,
-    ) -> Tensor<3> {
+    ) -> DihedralAngleChain {
+        let [b, l, _] = noised.vectors.dims();
         let cond = self.step(
             noised.clone(),
             previous.clone(),
@@ -266,8 +280,20 @@ impl WrapnfoldModel {
             amino_acid_distribution.chain_length(),
             &self.device(),
         );
-        let uncond = self.step(noised, previous, &uncond_aa, t, k, length_mask);
-        uncond.clone() + (cond - uncond) * cfg_scale
+        let uncond = self.step(noised, previous, &uncond_aa, t, k.clone(), length_mask);
+        let blended = uncond.angles.clone() + (cond.angles - uncond.angles) * cfg_scale;
+        let owned_mask;
+        let mask_ref = match length_mask {
+            Some(m) => m,
+            None => {
+                owned_mask = Tensor::<2, Bool>::from_data(
+                    TensorData::new(vec![true; b * l], [b, l]),
+                    &self.device(),
+                );
+                &owned_mask
+            }
+        };
+        DihedralAngleChain::new(blended, mask_ref, k)
     }
 
     /// Runs coarse-to-fine flow-matching generation across scales `[16, 4, 1]` using `seed`
@@ -319,11 +345,11 @@ impl WrapnfoldModel {
                     Some(&stage_mask),
                     cfg_scale,
                 );
-                x_t = DihedralAngleChain {
-                    angles: wrap_torus(x_t.angles + v_pred * dt),
-                    goarsity: x_t.goarsity,
-                    lengths: x_t.lengths,
-                };
+                x_t = DihedralAngleChain::new(
+                    x_t.angles + v_pred.angles * dt,
+                    &stage_mask,
+                    x_t.goarsity,
+                );
             }
 
             if stage + 1 < schedule.len() {

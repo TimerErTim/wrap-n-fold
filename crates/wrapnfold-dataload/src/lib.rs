@@ -4,7 +4,7 @@ use burn::{
     data::{
         dataloader::{DataLoader, DataLoaderBuilder, batcher::Batcher},
         dataset::{
-            Dataset, InMemDataset,
+            Dataset, DatasetError, InMemDataset,
             transform::{ComposedDataset, PartialDataset, SelectionDataset, ShuffledDataset},
         },
     },
@@ -198,8 +198,8 @@ pub fn load_train_test_split<P: AsRef<Path>>(
     ratio: f64,
     rng: &mut StdRng,
 ) -> Result<(
-    impl Dataset<Result<LoadedStructure, String>> + use<P>,
-    impl Dataset<Result<LoadedStructure, String>> + use<P>,
+    impl Dataset<LoadedStructure> + use<P>,
+    impl Dataset<LoadedStructure> + use<P>,
 )> {
     let domain_clusters = load_domain_clusters(
         data_folder.as_ref().join("domain-list.txt"),
@@ -338,12 +338,11 @@ fn load_structure(
 fn map_domain_list_to_loaded(
     dataset: impl Dataset<DomainListItem>,
     structure_files_dir: impl AsRef<Path>,
-) -> impl Dataset<Result<LoadedStructure, String>> {
+) -> impl Dataset<LoadedStructure> {
     let structure_files_dir = structure_files_dir.as_ref().to_path_buf();
-    // Wrap per-item errors as Ok(Err(..)) so the dataloader passes them to the batcher
-    // instead of aborting the epoch on the first invalid PDB file.
     BetterMappedDataset::functional_new(dataset, move |item| {
-        Ok(load_structure(&item, &structure_files_dir))
+        load_structure(&item, &structure_files_dir)
+            .map_err(|e| DatasetError::new(std::io::Error::other(e)))
     })
 }
 
@@ -370,12 +369,8 @@ impl TrainBatcher {
     }
 }
 
-impl Batcher<Result<LoadedStructure, String>, TrainBatch> for TrainBatcher {
-    fn batch(
-        &self,
-        items: Vec<Result<LoadedStructure, String>>,
-        device: &burn::prelude::Device,
-    ) -> TrainBatch {
+impl Batcher<LoadedStructure, TrainBatch> for TrainBatcher {
+    fn batch(&self, items: Vec<LoadedStructure>, device: &burn::prelude::Device) -> TrainBatch {
         let goarsity_levels = WrapnfoldModel::coarsity_schedule();
         let coarsest = goarsity_levels[0];
 
@@ -394,9 +389,6 @@ impl Batcher<Result<LoadedStructure, String>, TrainBatch> for TrainBatcher {
 
         let mut prepared = Vec::with_capacity(items.len());
         for item in &items {
-            let Ok(item) = item else {
-                continue;
-            };
             let Some(chain) = item.chains.first() else {
                 continue;
             };
@@ -506,13 +498,13 @@ impl Batcher<Result<LoadedStructure, String>, TrainBatch> for TrainBatcher {
                 },
                 t: Tensor::zeros([1], device),
                 k: Tensor::ones([1], device),
-                x_angles: DihedralAngleChain {
+                target_angles: DihedralAngleChain {
                     angles: zeros_2.clone(),
                     goarsity: one_i,
                     lengths: vec![0],
                 },
                 target_velocity: zeros_2,
-                x_selfdistances: ChainBackboneDistances {
+                target_selfdistance: ChainBackboneDistances {
                     distances: zeros_dist,
                 },
                 length_mask: Tensor::<2, Bool>::from_data(TensorData::new(vec![false], [1, 1]), device),
@@ -611,9 +603,9 @@ impl Batcher<Result<LoadedStructure, String>, TrainBatch> for TrainBatcher {
             x_k_pred: prev_angles.sincos(),
             t: t_tensor,
             k: Tensor::from_data(TensorData::from(k_f32.as_slice()), device),
-            x_angles: x1_angles,
+            target_angles: x1_angles,
             target_velocity: vel_target,
-            x_selfdistances,
+            target_selfdistance: x_selfdistances,
             length_mask,
             batch_size,
             chain_length,
@@ -631,10 +623,10 @@ impl InferenceBatcher {
     }
 }
 
-impl Batcher<Result<LoadedStructure, String>, InferenceBatch> for InferenceBatcher {
+impl Batcher<LoadedStructure, InferenceBatch> for InferenceBatcher {
     fn batch(
         &self,
-        items: Vec<Result<LoadedStructure, String>>,
+        items: Vec<LoadedStructure>,
         device: &burn::prelude::Device,
     ) -> InferenceBatch {
         let mut coords_batch = Vec::with_capacity(items.len());
@@ -643,9 +635,6 @@ impl Batcher<Result<LoadedStructure, String>, InferenceBatch> for InferenceBatch
         let mut lengths = Vec::with_capacity(items.len());
 
         for item in &items {
-            let Ok(item) = item else {
-                continue;
-            };
             let Some(chain) = item.chains.first() else {
                 continue;
             };
@@ -664,12 +653,12 @@ impl Batcher<Result<LoadedStructure, String>, InferenceBatch> for InferenceBatch
                     goarsity: Tensor::<1, Int>::ones([1], device),
                     lengths: Tensor::<1, Int>::zeros([1], device),
                 },
-                x_angles: DihedralAngleChain {
+                target_angles: DihedralAngleChain {
                     angles: Tensor::zeros([1, 1, 2], device),
                     goarsity: Tensor::<1, Int>::ones([1], device),
                     lengths: vec![0],
                 },
-                x_selfdistances: ChainBackboneDistances {
+                target_selfdistance: ChainBackboneDistances {
                     distances: Tensor::zeros([1, 3, 3], device),
                 },
                 length_mask: Tensor::<2, Bool>::from_data(TensorData::new(vec![false], [1, 1]), device),
@@ -686,8 +675,8 @@ impl Batcher<Result<LoadedStructure, String>, InferenceBatch> for InferenceBatch
 
         InferenceBatch {
             aa_distr,
-            x_angles,
-            x_selfdistances: ChainBackboneDistances::from(coordinates),
+            target_angles: x_angles,
+            target_selfdistance: ChainBackboneDistances::from(coordinates),
             length_mask,
             batch_size,
             chain_length,
@@ -696,7 +685,7 @@ impl Batcher<Result<LoadedStructure, String>, InferenceBatch> for InferenceBatch
 }
 
 pub fn train_batch_loader(
-    dataset: impl Dataset<Result<LoadedStructure, String>> + 'static,
+    dataset: impl Dataset<LoadedStructure> + 'static,
     seed: u64,
     batch_size: usize,
     chain_length: usize,
@@ -718,7 +707,7 @@ pub fn train_batch_loader(
 }
 
 pub fn inference_batch_loader(
-    dataset: impl Dataset<Result<LoadedStructure, String>> + 'static,
+    dataset: impl Dataset<LoadedStructure> + 'static,
     batch_size: usize,
     chain_length: usize,
     device: burn::prelude::Device,

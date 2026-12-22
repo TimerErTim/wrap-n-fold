@@ -7,7 +7,7 @@ use burn::{
 
 use crate::domain::{
     AminoAcid, L_C_N, L_CA_C, L_N_CA, NUM_AMINO_ACIDS, THETA_C_N_CA, THETA_CA_C_N, THETA_N_CA_C,
-    angular_difference,
+    angular_difference, wrap_torus,
 };
 
 /// Backbone torsion angles `(phi, psi)` in radians, shape `[B, L, 2]`.
@@ -19,6 +19,28 @@ pub struct DihedralAngleChain {
 }
 
 impl DihedralAngleChain {
+    /// Creates a chain from raw angles wrapped onto `[-π, π)` using `length_mask` for valid lengths.
+    pub fn new(
+        angles: Tensor<3>,
+        length_mask: &Tensor<2, Bool>,
+        goarsity: Tensor<1, Int>,
+    ) -> Self {
+        let lengths = length_mask
+            .clone()
+            .int()
+            .sum_dim(1)
+            .squeeze_dim::<1>(1)
+            .to_data()
+            .iter::<i64>()
+            .map(|v| v.max(0) as usize)
+            .collect();
+        Self {
+            angles: wrap_torus(angles),
+            goarsity,
+            lengths,
+        }
+    }
+
     pub fn random_uniform(batch_size: usize, chain_length: usize, device: &Device) -> Self {
         Self {
             angles: Tensor::random(
