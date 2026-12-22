@@ -5,9 +5,9 @@ use wrapnfold_model::{
     config::{LossConfig, WrapnfoldModelConfig},
     domain::{
         AminoAcid, L_C_N, L_CA_C, L_N_CA, NUM_AMINO_ACIDS, angular_difference,
-        interpolate_torus, target_velocity, wrap_torus,
+        implied_clean_angles, interpolate_torus, target_velocity, wrap_torus,
     },
-    loss::compute_loss,
+    loss::{compute_flow_loss, compute_loss},
     metrics::{
         RamachandranClass, clash_rate, classify_ramachandran, dihedral_mae_rmse_deg,
         evaluate_structure, kabsch_rmsd, lddt_score, ramachandran_stats, tm_score,
@@ -197,6 +197,22 @@ fn loss_ignores_padded_residues_and_is_zero_on_exact_match() {
     let disto: Vec<f32> = losses.distogram_loss.to_data().try_to_vec().unwrap();
     assert!(geo[0] < 1e-6, "geodesic loss leaked padding: {}", geo[0]);
     assert!(disto[0] < 1e-5, "distogram loss leaked padding: {}", disto[0]);
+
+    // Velocity MSE = 0 on exact match and implied_clean_angles recovers x1.
+    let x0 = Tensor::<3>::zeros([1, 4, 2], &dev);
+    let vel = target_velocity(x0.clone(), target.angles.clone());
+    let xt = wrap_torus(x0 + vel.clone() * 0.4);
+    let t = Tensor::<1>::from_floats([0.4], &dev);
+    let implied = DihedralAngleChain {
+        angles: implied_clean_angles(xt, vel.clone(), t),
+        goarsity: target.goarsity.clone(),
+        lengths: target.lengths.clone(),
+    };
+    let flow = compute_flow_loss(&vel, &vel, &implied, &target, &target_dist, &mask, &cfg);
+    let vmse: Vec<f32> = flow.velocity_mse_loss.to_data().try_to_vec().unwrap();
+    let ftotal: Vec<f32> = flow.total_loss.to_data().try_to_vec().unwrap();
+    assert!(vmse[0] < 1e-6, "velocity MSE should be 0, got {}", vmse[0]);
+    assert!(ftotal[0] < 1e-5, "flow total loss should be 0, got {}", ftotal[0]);
 }
 
 #[test]
@@ -224,11 +240,11 @@ fn model_coarsity_schedule_step_cfg_and_run() {
     let mask = lengths_to_mask(&[16, 12], 16, &dev);
 
     let cond = model.step(noised.clone(), prev.clone(), &aa, t.clone(), k.clone(), Some(&mask));
-    assert_eq!(cond.angles.dims(), [2, 16, 2]);
+    assert_eq!(cond.dims(), [2, 16, 2]);
 
     let cfg1 = model.step_cfg(noised, prev, &aa, t, k, Some(&mask), 1.0);
-    let c1: Vec<f32> = cond.angles.to_data().try_to_vec().unwrap();
-    let c2: Vec<f32> = cfg1.angles.to_data().try_to_vec().unwrap();
+    let c1: Vec<f32> = cond.to_data().try_to_vec().unwrap();
+    let c2: Vec<f32> = cfg1.to_data().try_to_vec().unwrap();
     for (a, b) in c1.iter().zip(c2.iter()) {
         assert!(approx_eq(*a, *b, 1e-5));
     }

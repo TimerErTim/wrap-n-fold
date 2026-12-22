@@ -22,7 +22,7 @@ use std::{
 use structscope_core::{ParseOptions, Structure};
 use structscope_features::dihedral::{self, ResidueDihedrals};
 use wrapnfold_model::{
-    domain::{AminoAcid, interpolate_torus_tensor},
+    domain::{AminoAcid, interpolate_torus_tensor, target_velocity, wrap_torus},
     items::{InferenceBatch, TrainBatch},
     model::WrapnfoldModel,
     proteinchains::{
@@ -351,14 +351,21 @@ pub struct TrainBatcher {
     rng: Arc<Mutex<StdRng>>,
     chain_length: usize,
     cfg_dropout_prob: f64,
+    prev_jitter_std: f32,
 }
 
 impl TrainBatcher {
-    pub fn new(seed: u64, chain_length: usize, cfg_dropout_prob: f64) -> Self {
+    pub fn new(
+        seed: u64,
+        chain_length: usize,
+        cfg_dropout_prob: f64,
+        prev_jitter_std: f32,
+    ) -> Self {
         Self {
             rng: Arc::new(Mutex::new(StdRng::seed_from_u64(seed))),
             chain_length,
             cfg_dropout_prob,
+            prev_jitter_std,
         }
     }
 }
@@ -419,10 +426,30 @@ impl Batcher<Result<LoadedStructure, String>, TrainBatch> for TrainBatcher {
                 DihedralAngleChain::zeroes(1, eff_len, device)
             } else {
                 let prev_scale = goarsity_levels[k_idx - 1];
-                raw_x1
+                let base = raw_x1
                     .downsample(prev_scale)
                     .upsample(prev_scale / k)
-                    .slice_length(eff_len)
+                    .slice_length(eff_len);
+                if self.prev_jitter_std > 0.0 {
+                    let jitter: Vec<f32> = (0..eff_len * 2)
+                        .map(|_| {
+                            // Irwin-Hall (sum of 3 uniforms scaled) avoids pulling in rand_distr.
+                            let u = rng.random_range(-1.0f32..1.0)
+                                + rng.random_range(-1.0f32..1.0)
+                                + rng.random_range(-1.0f32..1.0);
+                            u * self.prev_jitter_std
+                        })
+                        .collect();
+                    let jitter_t =
+                        Tensor::<1>::from_data(jitter.as_slice(), device).reshape([1, eff_len, 2]);
+                    DihedralAngleChain {
+                        angles: wrap_torus(base.angles + jitter_t),
+                        goarsity: base.goarsity,
+                        lengths: base.lengths,
+                    }
+                } else {
+                    base
+                }
             };
 
             let raw_aa = AminoAcidDistribution::from_vec(
@@ -480,10 +507,11 @@ impl Batcher<Result<LoadedStructure, String>, TrainBatch> for TrainBatcher {
                 t: Tensor::zeros([1], device),
                 k: Tensor::ones([1], device),
                 x_angles: DihedralAngleChain {
-                    angles: zeros_2,
+                    angles: zeros_2.clone(),
                     goarsity: one_i,
                     lengths: vec![0],
                 },
+                target_velocity: zeros_2,
                 x_selfdistances: ChainBackboneDistances {
                     distances: zeros_dist,
                 },
@@ -545,6 +573,7 @@ impl Batcher<Result<LoadedStructure, String>, TrainBatch> for TrainBatcher {
 
         let t_tensor = Tensor::<1>::from_data(TensorData::from(t_vals.as_slice()), device);
         let t_bcast = t_tensor.clone().unsqueeze_dim::<2>(1).unsqueeze_dim::<3>(2);
+        let vel_target = target_velocity(x0_batch.angles.clone(), x1_angles.angles.clone());
         let xt_angles = DihedralAngleChain {
             angles: interpolate_torus_tensor(x0_batch.angles, x1_angles.angles.clone(), t_bcast),
             goarsity: k_int,
@@ -583,6 +612,7 @@ impl Batcher<Result<LoadedStructure, String>, TrainBatch> for TrainBatcher {
             t: t_tensor,
             k: Tensor::from_data(TensorData::from(k_f32.as_slice()), device),
             x_angles: x1_angles,
+            target_velocity: vel_target,
             x_selfdistances,
             length_mask,
             batch_size,
@@ -671,9 +701,15 @@ pub fn train_batch_loader(
     batch_size: usize,
     chain_length: usize,
     cfg_dropout_prob: f64,
+    prev_jitter_std: f32,
     device: burn::prelude::Device,
 ) -> Arc<dyn DataLoader<TrainBatch>> {
-    DataLoaderBuilder::new(TrainBatcher::new(seed, chain_length, cfg_dropout_prob))
+    DataLoaderBuilder::new(TrainBatcher::new(
+        seed,
+        chain_length,
+        cfg_dropout_prob,
+        prev_jitter_std,
+    ))
         .num_workers(8)
         .shuffle(seed)
         .set_device(device)

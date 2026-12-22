@@ -44,7 +44,7 @@ fn make_structure(len: usize) -> LoadedStructure {
 fn train_batcher_pads_to_exact_chain_length_with_per_sample_coarsity() {
     let dev = Device::flex();
     let chain_length = 20;
-    let batcher = TrainBatcher::new(7, chain_length, 0.0);
+    let batcher = TrainBatcher::new(7, chain_length, 0.0, 0.1);
     let items = vec![
         Ok(make_structure(10)),
         Err(String::from("invalid")),
@@ -58,6 +58,7 @@ fn train_batcher_pads_to_exact_chain_length_with_per_sample_coarsity() {
     assert_eq!(batch.x_t.vectors.dims(), [2, chain_length, 4]);
     assert_eq!(batch.x_k_pred.vectors.dims(), [2, chain_length, 4]);
     assert_eq!(batch.x_angles.angles.dims(), [2, chain_length, 2]);
+    assert_eq!(batch.target_velocity.dims(), [2, chain_length, 2]);
     assert_eq!(
         batch.x_selfdistances.distances.dims(),
         [2, chain_length * 3, chain_length * 3]
@@ -71,7 +72,7 @@ fn train_batcher_pads_to_exact_chain_length_with_per_sample_coarsity() {
 #[test]
 fn train_batcher_applies_cfg_dropout_deterministically() {
     let dev = Device::flex();
-    let batcher = TrainBatcher::new(42, 32, 1.0);
+    let batcher = TrainBatcher::new(42, 32, 1.0, 0.0);
     let batch = batcher.batch(vec![Ok(make_structure(16))], &dev);
     let probs: Vec<f32> = batch.aa_distr.probabilities.to_data().try_to_vec().unwrap();
     assert!(probs.iter().all(|&p| p == 0.0));

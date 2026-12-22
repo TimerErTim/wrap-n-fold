@@ -50,6 +50,9 @@ struct TrainArgs {
     #[arg(long, default_value_t = 0.1)]
     cfg_dropout_prob: f64,
 
+    #[arg(long, default_value_t = 0.1)]
+    prev_jitter_std: f32,
+
     #[arg(long, default_value_t = 4)]
     inference_steps: usize,
 
@@ -71,6 +74,7 @@ fn main() -> Result<()> {
                 epochs: args.epochs,
                 learning_rate: args.lr,
                 cfg_dropout_prob: args.cfg_dropout_prob,
+                prev_jitter_std: args.prev_jitter_std,
                 inference_steps: args.inference_steps,
                 resume: args.resume,
                 model_config: WrapnfoldModelConfig::default(),

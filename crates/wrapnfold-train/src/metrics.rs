@@ -15,6 +15,7 @@ use wrapnfold_model::metrics::StructureMetrics;
 #[derive(Debug, Clone)]
 pub struct TrainStepOutput {
     pub total_loss: Tensor<1>,
+    pub velocity_mse_loss: Tensor<1>,
     pub geodesic_loss: Tensor<1>,
     pub distogram_loss: Tensor<1>,
     pub clash_loss: Tensor<1>,
@@ -268,6 +269,78 @@ define_loss_metric!(TotalLossMetric, TotalLossInput, "total_loss", |t, _g, _d, _
 define_loss_metric!(GeodesicLossMetric, GeodesicLossInput, "geodesic_loss", |_t, g, _d, _c| g);
 define_loss_metric!(DistogramLossMetric, DistogramLossInput, "distogram_loss", |_t, _g, d, _c| d);
 define_loss_metric!(ClashLossMetric, ClashLossInput, "clash_loss", |_t, _g, _d, c| c);
+
+pub struct VelocityMseLossInput(pub f64);
+
+impl Adaptor<VelocityMseLossInput> for TrainStepOutput {
+    fn adapt(&self) -> VelocityMseLossInput {
+        VelocityMseLossInput(self.velocity_mse_loss.clone().into_scalar::<f32>() as f64)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct VelocityMseLossMetric {
+    state: ScalarMetricState,
+}
+
+impl Default for VelocityMseLossMetric {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl VelocityMseLossMetric {
+    pub fn new() -> Self {
+        Self {
+            state: ScalarMetricState::new("velocity_mse_loss", None, false),
+        }
+    }
+}
+
+impl Metric for VelocityMseLossMetric {
+    type Input = VelocityMseLossInput;
+
+    fn name(&self) -> MetricName {
+        Arc::new(self.state.name.to_string())
+    }
+
+    fn attributes(&self) -> MetricAttributes {
+        self.state.attributes()
+    }
+
+    fn update(
+        &mut self,
+        item: &Self::Input,
+        _metadata: &MetricMetadata,
+    ) -> Result<SerializedEntry, TensorReadError> {
+        Ok(self.state.push(item.0))
+    }
+
+    fn compute(&mut self) -> Result<SerializedEntry, TensorReadError> {
+        Ok(self.state.format_entry(self.state.avg()))
+    }
+
+    fn clear(&mut self) {
+        self.state.clear();
+    }
+}
+
+impl Numeric for VelocityMseLossMetric {
+    fn value(&self) -> Option<NumericEntry> {
+        (self.state.count > 0).then_some(NumericEntry::Value(self.state.last))
+    }
+
+    fn running_value(&self) -> Option<NumericEntry> {
+        (self.state.count > 0).then_some(NumericEntry::Aggregated {
+            aggregated_value: self.state.avg(),
+            count: self.state.count,
+        })
+    }
+
+    fn final_value(&self) -> NumericEntry {
+        NumericEntry::Final(self.state.avg())
+    }
+}
 
 define_structure_metric!(CaRmsdMetric, CaRmsdInput, "ca_rmsd", Some("Å"), false, |m| m.ca_rmsd as f64);
 define_structure_metric!(

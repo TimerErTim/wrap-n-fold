@@ -36,6 +36,17 @@ pub fn target_velocity<const D: usize>(x0: Tensor<D>, x1: Tensor<D>) -> Tensor<D
     angular_difference(x1, x0)
 }
 
+/// Computes implied clean torsion angles `wrap(x_t + (1 - t) * v_pred)` from predicted velocity.
+#[inline(always)]
+pub fn implied_clean_angles(x_t: Tensor<3>, v_pred: Tensor<3>, t: Tensor<1>) -> Tensor<3> {
+    let one_minus_t = t
+        .neg()
+        .add_scalar(1.0)
+        .unsqueeze_dim::<2>(1)
+        .unsqueeze_dim::<3>(2);
+    wrap_torus(x_t + one_minus_t * v_pred)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AminoAcid {
     Ala = 0,

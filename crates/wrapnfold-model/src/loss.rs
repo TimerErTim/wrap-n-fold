@@ -15,10 +15,48 @@ use crate::{
 /// Per-sample losses shaped `[B]`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LossMetrics {
+    pub velocity_mse_loss: Tensor<1>,
     pub geodesic_loss: Tensor<1>,
     pub distogram_loss: Tensor<1>,
     pub clash_loss: Tensor<1>,
     pub total_loss: Tensor<1>,
+}
+
+/// Computes velocity MSE loss against `target_velocity` plus endpoint losses on implied `x_1`.
+pub fn compute_flow_loss(
+    pred_velocity: &Tensor<3>,
+    target_velocity: &Tensor<3>,
+    implied_x1: &DihedralAngleChain,
+    target_angles: &DihedralAngleChain,
+    target_distances: &ChainBackboneDistances,
+    length_mask: &Tensor<2, Bool>,
+    cfg: &LossConfig,
+) -> LossMetrics {
+    let velocity_mse_loss = compute_velocity_mse_loss(pred_velocity, target_velocity, length_mask);
+    let endpoint = compute_loss(implied_x1, target_angles, target_distances, length_mask, cfg);
+    let total_loss = velocity_mse_loss.clone() + endpoint.total_loss;
+    LossMetrics {
+        velocity_mse_loss,
+        geodesic_loss: endpoint.geodesic_loss,
+        distogram_loss: endpoint.distogram_loss,
+        clash_loss: endpoint.clash_loss,
+        total_loss,
+    }
+}
+
+/// Masked per-sample mean squared error between predicted and target angular velocities.
+pub fn compute_velocity_mse_loss(
+    pred_velocity: &Tensor<3>,
+    target_velocity: &Tensor<3>,
+    length_mask: &Tensor<2, Bool>,
+) -> Tensor<1> {
+    let mask_f = length_mask.clone().float();
+    let count = mask_f.clone().sum_dim(1).squeeze_dim::<1>(1).clamp_min(1.0);
+    let sq_err = (pred_velocity.clone() - target_velocity.clone())
+        .powf_scalar(2.0)
+        .sum_dim(2)
+        .squeeze_dim::<2>(2);
+    (sq_err * mask_f).sum_dim(1).squeeze_dim::<1>(1) / count
 }
 
 pub fn compute_loss(
@@ -38,10 +76,12 @@ pub fn compute_loss(
     } else {
         Tensor::zeros_like(&geodesic_loss)
     };
-    let total_loss = geodesic_loss.clone()
+    let velocity_mse_loss = Tensor::zeros_like(&geodesic_loss);
+    let total_loss = geodesic_loss.clone() * cfg.geodesic_lambda
         + distogram_loss.clone() * cfg.distogram_lambda
         + clash_loss.clone() * cfg.clash_lambda;
     LossMetrics {
+        velocity_mse_loss,
         geodesic_loss,
         distogram_loss,
         clash_loss,

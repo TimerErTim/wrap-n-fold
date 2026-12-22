@@ -28,12 +28,12 @@ use wrapnfold_dataload::{
 };
 use wrapnfold_model::{
     config::{LossConfig, WrapnfoldModelConfig},
-    domain::AminoAcid,
+    domain::{AminoAcid, implied_clean_angles},
     items::{InferenceBatch, TrainBatch},
-    loss::compute_loss,
+    loss::{compute_flow_loss, compute_loss},
     metrics::{RamaStats, StructureMetrics, evaluate_structure},
     model::WrapnfoldModel,
-    proteinchains::ChainBackboneCoordinates,
+    proteinchains::{ChainBackboneCoordinates, DihedralAngleChain},
 };
 
 pub mod logger;
@@ -44,7 +44,7 @@ use metrics::{
     BackboneRmsdMetric, CaRmsdMetric, ClashLossMetric, ClashRateMetric, DihedralMaeMetric,
     DihedralRmseMetric, DistogramLossMetric, GeodesicLossMetric, InferenceStepOutput, LddtMetric,
     RamaAllowedMetric, RamaFavoredMetric, RamaOutlierMetric, RamaZMetric, TmScoreMetric,
-    TotalLossMetric, TrainStepOutput,
+    TotalLossMetric, TrainStepOutput, VelocityMseLossMetric,
 };
 
 #[derive(Debug, Clone)]
@@ -58,6 +58,7 @@ pub struct TrainConfig {
     pub epochs: usize,
     pub learning_rate: f64,
     pub cfg_dropout_prob: f64,
+    pub prev_jitter_std: f32,
     pub inference_steps: usize,
     pub resume: Option<usize>,
     pub model_config: WrapnfoldModelConfig,
@@ -76,6 +77,7 @@ impl Default for TrainConfig {
             epochs: 1000,
             learning_rate: 3e-4,
             cfg_dropout_prob: 0.1,
+            prev_jitter_std: 0.1,
             inference_steps: 4,
             resume: None,
             model_config: WrapnfoldModelConfig::default(),
@@ -122,16 +124,24 @@ impl TrainStep for WrapnfoldLearnerModel {
     type Output = TrainStepOutput;
 
     fn step(&self, batch: Self::Input) -> TrainOutput<Self::Output> {
-        let pred = self.model.step(
+        let xt_angles = batch.x_t.to_angle_chain();
+        let v_pred = self.model.step(
             batch.x_t,
             batch.x_k_pred,
             &batch.aa_distr,
-            batch.t,
+            batch.t.clone(),
             batch.k.int(),
             Some(&batch.length_mask),
         );
-        let losses = compute_loss(
-            &pred,
+        let implied_x1 = DihedralAngleChain {
+            angles: implied_clean_angles(xt_angles.angles, v_pred.clone(), batch.t),
+            goarsity: xt_angles.goarsity,
+            lengths: xt_angles.lengths,
+        };
+        let losses = compute_flow_loss(
+            &v_pred,
+            &batch.target_velocity,
+            &implied_x1,
             &batch.x_angles,
             &batch.x_selfdistances,
             &batch.length_mask,
@@ -141,6 +151,7 @@ impl TrainStep for WrapnfoldLearnerModel {
         let grads = total_loss.backward();
         let output = TrainStepOutput {
             total_loss,
+            velocity_mse_loss: losses.velocity_mse_loss.mean(),
             geodesic_loss: losses.geodesic_loss.mean(),
             distogram_loss: losses.distogram_loss.mean(),
             clash_loss: losses.clash_loss.mean(),
@@ -221,6 +232,7 @@ pub fn run_training(config: TrainConfig, device: Device) -> Result<()> {
         config.batch_size,
         config.chain_length,
         config.cfg_dropout_prob,
+        config.prev_jitter_std,
         device.clone(),
     );
     let valid_loader =
@@ -242,6 +254,7 @@ pub fn run_training(config: TrainConfig, device: Device) -> Result<()> {
         .with_default_checkpointers()
         .with_checkpointing_strategy(checkpointing)
         .metric_train_numeric(TotalLossMetric::new())
+        .metric_train_numeric(VelocityMseLossMetric::new())
         .metric_train_numeric(GeodesicLossMetric::new())
         .metric_train_numeric(DistogramLossMetric::new())
         .metric_train_numeric(ClashLossMetric::new())

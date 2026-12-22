@@ -12,12 +12,12 @@ use rand::{RngExt, SeedableRng, rngs::StdRng};
 
 use crate::{
     config::WrapnfoldModelConfig,
-    domain::{NUM_AMINO_ACIDS, interpolate_torus},
+    domain::{NUM_AMINO_ACIDS, wrap_torus},
     proteinchains::{AminoAcidDistribution, DihedralAngleChain, DihedralSincosChain},
 };
 
 const INPUT_DIM: usize = 4 + 4 + NUM_AMINO_ACIDS;
-const OUTPUT_DIM: usize = 4;
+const OUTPUT_DIM: usize = 2;
 
 #[derive(Debug, Module)]
 struct MultiHeadSelfAttention {
@@ -193,8 +193,8 @@ impl WrapnfoldModel {
         val
     }
 
-    /// Predicts denoised `x_1` backbone torsion angles given noised `x_t`, coarser `previous`,
-    /// amino acid distribution, timestep `t ∈ [0, 1]`, and coarsity scale `k`.
+    /// Predicts unconstrained angular flow velocity `v_θ ∈ ℝ^[B, L, 2]` given noised `x_t`,
+    /// coarser `previous`, amino acid distribution, timestep `t ∈ [0, 1]`, and coarsity scale `k`.
     pub fn step(
         &self,
         noised: DihedralSincosChain,
@@ -203,11 +203,11 @@ impl WrapnfoldModel {
         t: Tensor<1>,
         k: Tensor<1, Int>,
         length_mask: Option<&Tensor<2, Bool>>,
-    ) -> DihedralAngleChain {
+    ) -> Tensor<3> {
         let [b, l, _] = noised.vectors.dims();
         let x_in = Tensor::cat(
             vec![
-                noised.vectors.clone(),
+                noised.vectors,
                 previous.vectors,
                 amino_acid_distribution.probabilities.clone(),
             ],
@@ -232,17 +232,11 @@ impl WrapnfoldModel {
             h = block.forward(h, length_mask);
         }
 
-        let delta = self.out_proj.forward(self.out_norm.forward(h));
-        let pred_vectors = noised.vectors + delta;
-        let out_sincos = DihedralSincosChain {
-            vectors: pred_vectors,
-            goarsity: noised.goarsity,
-            lengths: noised.lengths,
-        };
-        out_sincos.to_angle_chain()
+        self.out_proj.forward(self.out_norm.forward(h))
     }
 
-    /// Classifier-free guided prediction step blending unconditional and conditioned predictions.
+    /// Classifier-free guided velocity step blending unconditional and conditioned predictions
+    /// in tangent space: `v_cfg = v_uncond + cfg_scale * (v_cond - v_uncond)`.
     #[allow(clippy::too_many_arguments)]
     pub fn step_cfg(
         &self,
@@ -253,7 +247,7 @@ impl WrapnfoldModel {
         k: Tensor<1, Int>,
         length_mask: Option<&Tensor<2, Bool>>,
         cfg_scale: f64,
-    ) -> DihedralAngleChain {
+    ) -> Tensor<3> {
         let cond = self.step(
             noised.clone(),
             previous.clone(),
@@ -271,12 +265,7 @@ impl WrapnfoldModel {
             &self.device(),
         );
         let uncond = self.step(noised, previous, &uncond_aa, t, k, length_mask);
-        let guided = interpolate_torus(uncond.angles, cond.angles, cfg_scale);
-        DihedralAngleChain {
-            angles: guided,
-            goarsity: cond.goarsity,
-            lengths: cond.lengths,
-        }
+        uncond.clone() + (cond - uncond) * cfg_scale
     }
 
     /// Runs coarse-to-fine flow-matching generation across scales `[16, 4, 1]` using `seed`
@@ -314,10 +303,11 @@ impl WrapnfoldModel {
                 .collect();
             let mut x_t = DihedralAngleChain::from_dihedrals_vec(noise, stage_len, &dev);
 
+            let dt = 1.0 / steps as f64;
             for i in 0..steps {
-                let t_val = i as f64 / steps as f64;
+                let t_val = i as f64 * dt;
                 let t_tensor = Tensor::<1>::full([b], t_val, &dev);
-                let x_1_pred = self.step_cfg(
+                let v_pred = self.step_cfg(
                     x_t.clone().sincos(),
                     previous_sincos.clone(),
                     &down_aa,
@@ -326,10 +316,8 @@ impl WrapnfoldModel {
                     None,
                     cfg_scale,
                 );
-                let remaining = (1.0 - t_val).max(1.0 / steps as f64);
-                let step_frac = (1.0 / steps as f64) / remaining;
                 x_t = DihedralAngleChain {
-                    angles: interpolate_torus(x_t.angles, x_1_pred.angles, step_frac.min(1.0)),
+                    angles: wrap_torus(x_t.angles + v_pred * dt),
                     goarsity: x_t.goarsity,
                     lengths: x_t.lengths,
                 };

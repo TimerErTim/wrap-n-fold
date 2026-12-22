@@ -24,6 +24,7 @@ pub struct TrainBatch {
     pub k: Tensor<1>,
 
     pub x_angles: DihedralAngleChain,
+    pub target_velocity: Tensor<3>,
     pub x_selfdistances: ChainBackboneDistances,
 
     pub length_mask: Tensor<2, Bool>,

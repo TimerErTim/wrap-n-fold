@@ -29,6 +29,9 @@ impl Default for WrapnfoldModelConfig {
 /// Configuration for the composite backbone flow-matching loss.
 #[derive(Config, Debug)]
 pub struct LossConfig {
+    /// Weight for the implied clean-angle geodesic torsion loss (relative to velocity MSE = 1.0).
+    #[config(default = 0.5)]
+    pub geodesic_lambda: f32,
     /// Exponent `p` for wrapped angular error `|Δθ|^p` in the geodesic torsion loss.
     #[config(default = 2.0)]
     pub geodesic_p: f32,
