@@ -330,6 +330,11 @@ pub fn run_training(config: TrainConfig, device: Device) -> Result<()> {
         .metric_valid_numeric(RamaZMetric::new())
         .num_epochs(config.epochs);
 
+    #[cfg(feature = "cuda")]
+    {
+        training = training.metric_train(burn::train::metric::CudaMetric::new());
+    }
+
     if config.grad_accumulation > 1 {
         training = training.grads_accumulation(config.grad_accumulation);
     }
