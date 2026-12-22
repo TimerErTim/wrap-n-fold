@@ -237,6 +237,7 @@ pub fn run_training(config: TrainConfig, device: Device) -> Result<()> {
         .build();
 
     let mut training = SupervisedTraining::new(&config.checkpoint_dir, train_loader, valid_loader)
+        .with_application_logger(None)
         .with_metric_logger(tb)
         .with_default_checkpointers()
         .with_checkpointing_strategy(checkpointing)

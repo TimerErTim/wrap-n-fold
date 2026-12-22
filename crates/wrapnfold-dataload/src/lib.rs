@@ -450,6 +450,44 @@ impl Batcher<Result<LoadedStructure, String>, TrainBatch> for TrainBatcher {
         drop(rng);
 
         let batch_size = prepared.len();
+        if batch_size == 0 {
+            let zeros_4 = Tensor::zeros([1, 1, 4], device);
+            let zeros_2 = Tensor::zeros([1, 1, 2], device);
+            let zeros_aa = Tensor::zeros([1, 1, 20], device);
+            let zeros_dist = Tensor::zeros([1, 3, 3], device);
+            let one_i = Tensor::<1, Int>::ones([1], device);
+            let zero_l = Tensor::<1, Int>::zeros([1], device);
+            return TrainBatch {
+                aa_distr: AminoAcidDistribution {
+                    probabilities: zeros_aa,
+                    goarsity: one_i.clone(),
+                    lengths: zero_l,
+                },
+                x_t: wrapnfold_model::proteinchains::DihedralSincosChain {
+                    vectors: zeros_4.clone(),
+                    goarsity: one_i.clone(),
+                    lengths: Tensor::<1, Int>::zeros([1], device),
+                },
+                x_k_pred: wrapnfold_model::proteinchains::DihedralSincosChain {
+                    vectors: zeros_4,
+                    goarsity: one_i.clone(),
+                    lengths: Tensor::<1, Int>::zeros([1], device),
+                },
+                t: Tensor::zeros([1], device),
+                k: Tensor::ones([1], device),
+                x_angles: DihedralAngleChain {
+                    angles: zeros_2,
+                    goarsity: one_i,
+                    lengths: vec![0],
+                },
+                x_selfdistances: ChainBackboneDistances {
+                    distances: zeros_dist,
+                },
+                length_mask: Tensor::<2, Bool>::from_data(TensorData::new(vec![false], [1, 1]), device),
+                batch_size: 0,
+                chain_length: 1,
+            };
+        }
         let chain_length = prepared.iter().map(|s| s.eff_len).max().unwrap_or(0);
         let eff_lengths: Vec<usize> = prepared.iter().map(|s| s.eff_len).collect();
         let t_vals: Vec<f32> = prepared.iter().map(|s| s.t).collect();
@@ -585,6 +623,26 @@ impl Batcher<Result<LoadedStructure, String>, InferenceBatch> for InferenceBatch
         }
 
         let batch_size = lengths.len();
+        if batch_size == 0 {
+            return InferenceBatch {
+                aa_distr: AminoAcidDistribution {
+                    probabilities: Tensor::zeros([1, 1, 20], device),
+                    goarsity: Tensor::<1, Int>::ones([1], device),
+                    lengths: Tensor::<1, Int>::zeros([1], device),
+                },
+                x_angles: DihedralAngleChain {
+                    angles: Tensor::zeros([1, 1, 2], device),
+                    goarsity: Tensor::<1, Int>::ones([1], device),
+                    lengths: vec![0],
+                },
+                x_selfdistances: ChainBackboneDistances {
+                    distances: Tensor::zeros([1, 3, 3], device),
+                },
+                length_mask: Tensor::<2, Bool>::from_data(TensorData::new(vec![false], [1, 1]), device),
+                batch_size: 0,
+                chain_length: 1,
+            };
+        }
         let chain_length = lengths.iter().copied().max().unwrap_or(0);
         let coordinates =
             ChainBackboneCoordinates::from_xyz_vec(coords_batch, chain_length, device);
