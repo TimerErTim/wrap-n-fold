@@ -246,7 +246,7 @@ pub fn run_training(config: TrainConfig, device: Device) -> Result<()> {
         .init();
 
     let (train, valid) =
-        load_train_test_split(config.data_folder.clone(), ClusterLevel::CATH, 0.8, &mut rng)?;
+        load_train_test_split(config.data_folder.clone(), ClusterLevel::CATH, 0.95, &mut rng)?;
     let train_len = train.len();
     let train_loader = train_batch_loader(
         train,

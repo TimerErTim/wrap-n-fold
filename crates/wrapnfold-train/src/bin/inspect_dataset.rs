@@ -9,11 +9,11 @@ pub fn main() -> Result<()> {
     let data_folder = PathBuf::from(std::env::var("DATA_DIR").unwrap()).join("cath-dataset-nonredundant-S40");
     let mut rng = StdRng::seed_from_u64(42);
 
-    let (train_dataset, test_dataset) = load_train_test_split(&data_folder, ClusterLevel::CAT, 0.8, &mut rng)?;
+    let (train_dataset, test_dataset) = load_train_test_split(&data_folder, ClusterLevel::CAT, 0.9, &mut rng)?;
     
     println!("CAT clusters: Train = {} items; Test = {} items", train_dataset.len(), test_dataset.len());
 
-    let (train_dataset, test_dataset) = load_train_test_split(data_folder.clone(), ClusterLevel::CATH, 0.8, &mut rng)?;
+    let (train_dataset, test_dataset) = load_train_test_split(data_folder.clone(), ClusterLevel::CATH, 0.9, &mut rng)?;
     println!("CATH clusters: Train = {} items; Test = {} items", train_dataset.len(), test_dataset.len());
 
     let train_loader = train_batch_loader(train_dataset, 32, 8, 512, 0.1, 0.1, Device::flex());
