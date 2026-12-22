@@ -41,28 +41,20 @@ fn make_structure(len: usize) -> LoadedStructure {
 }
 
 #[test]
-fn train_batcher_uses_variable_batch_length_and_per_sample_coarsity() {
+fn train_batcher_pads_to_fixed_chain_length_with_per_sample_coarsity() {
     let dev = Device::flex();
     let max_chain_length = 20;
     let batcher = TrainBatcher::new(7, max_chain_length, 0.0);
     let items = vec![
         Ok(make_structure(10)),
-        Err("invalid".to_string()),
+        Err(String::from("invalid")),
         Ok(make_structure(45)),
     ];
     let batch = batcher.batch(items, &dev);
 
     assert_eq!(batch.batch_size, 2);
-    let k_vals: Vec<f32> = batch.k.to_data().try_to_vec().unwrap();
-    let expected_len = [10usize, 20usize]
-        .iter()
-        .zip(k_vals.iter())
-        .map(|(&len, &k)| len.div_ceil(k as usize))
-        .max()
-        .unwrap();
-
+    let expected_len = 32; // 20 rounded up to multiple of total coarsity (16)
     assert_eq!(batch.chain_length, expected_len);
-    assert!(batch.chain_length <= max_chain_length);
     assert_eq!(batch.x_t.vectors.dims(), [2, expected_len, 4]);
     assert_eq!(batch.x_k_pred.vectors.dims(), [2, expected_len, 4]);
     assert_eq!(batch.x_angles.angles.dims(), [2, expected_len, 2]);

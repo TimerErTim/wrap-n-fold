@@ -160,6 +160,10 @@ pub fn load_domain_clusters(
         if !structure_files_dir.join(&item.label).is_file() {
             continue;
         }
+        // Validate upfront and immediately drop parsed structure to avoid holding all PDBs in RAM.
+        if load_structure(&item, structure_files_dir).is_err() {
+            continue;
+        }
         let cluster = match cluster_level {
             ClusterLevel::CAT => {
                 Cluster::CAT(item.class_id, item.architecture_id, item.topology_id)
@@ -488,7 +492,8 @@ impl Batcher<Result<LoadedStructure, String>, TrainBatch> for TrainBatcher {
                 chain_length: 1,
             };
         }
-        let chain_length = prepared.iter().map(|s| s.eff_len).max().unwrap_or(0);
+        let total_coarsity: usize = WrapnfoldModel::GOARSITY_FACTORS.iter().product();
+        let chain_length = self.max_chain_length.div_ceil(total_coarsity) * total_coarsity;
         let eff_lengths: Vec<usize> = prepared.iter().map(|s| s.eff_len).collect();
         let t_vals: Vec<f32> = prepared.iter().map(|s| s.t).collect();
         let k_vals: Vec<usize> = prepared.iter().map(|s| s.k).collect();
@@ -670,7 +675,7 @@ pub fn train_batch_loader(
     device: burn::prelude::Device,
 ) -> Arc<dyn DataLoader<TrainBatch>> {
     DataLoaderBuilder::new(TrainBatcher::new(seed, max_chain_length, cfg_dropout_prob))
-        .num_workers(4)
+        .num_workers(8)
         .shuffle(seed)
         .set_device(device)
         .batch_size(batch_size)
@@ -684,7 +689,7 @@ pub fn inference_batch_loader(
     device: burn::prelude::Device,
 ) -> Arc<dyn DataLoader<InferenceBatch>> {
     DataLoaderBuilder::new(InferenceBatcher::new(max_chain_length))
-        .num_workers(4)
+        .num_workers(8)
         .set_device(device)
         .batch_size(batch_size)
         .build(dataset)
