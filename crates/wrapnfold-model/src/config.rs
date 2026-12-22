@@ -48,7 +48,7 @@ pub struct LossConfig {
     #[config(default = 20.0)]
     pub distogram_distance_clamp: f32,
     /// Weight for the non-bonded steric clash penalty (`|i - j| > 3`).
-    #[config(default = 0.1)]
+    #[config(default = 6.0)]
     pub clash_lambda: f32,
     /// Minimum allowed non-bonded atom distance (in Å) before incurring a clash penalty.
     #[config(default = 2.0)]

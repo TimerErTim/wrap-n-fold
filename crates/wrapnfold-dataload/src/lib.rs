@@ -677,7 +677,7 @@ impl Batcher<Result<LoadedStructure, String>, InferenceBatch> for InferenceBatch
                 chain_length: 1,
             };
         }
-        let chain_length = lengths.iter().copied().max().unwrap_or(0);
+        let chain_length = self.chain_length;
         let coordinates =
             ChainBackboneCoordinates::from_xyz_vec(coords_batch, chain_length, device);
         let aa_distr = AminoAcidDistribution::from_vec(aa_batch, chain_length, device);

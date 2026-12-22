@@ -79,7 +79,7 @@ fn train_batcher_applies_cfg_dropout_deterministically() {
 }
 
 #[test]
-fn inference_batcher_uses_variable_length_and_skips_errors() {
+fn inference_batcher_pads_to_fixed_length_and_skips_errors() {
     let dev = Device::flex();
     let batcher = InferenceBatcher::new(32);
     let batch = batcher.batch(
@@ -92,11 +92,11 @@ fn inference_batcher_uses_variable_length_and_skips_errors() {
     );
 
     assert_eq!(batch.batch_size, 2);
-    assert_eq!(batch.chain_length, 24);
-    assert_eq!(batch.aa_distr.probabilities.dims(), [2, 24, 20]);
-    assert_eq!(batch.x_angles.angles.dims(), [2, 24, 2]);
-    assert_eq!(batch.x_selfdistances.distances.dims(), [2, 72, 72]);
-    assert_eq!(batch.length_mask.dims(), [2, 24]);
+    assert_eq!(batch.chain_length, 32);
+    assert_eq!(batch.aa_distr.probabilities.dims(), [2, 32, 20]);
+    assert_eq!(batch.x_angles.angles.dims(), [2, 32, 2]);
+    assert_eq!(batch.x_selfdistances.distances.dims(), [2, 96, 96]);
+    assert_eq!(batch.length_mask.dims(), [2, 32]);
 }
 
 #[test]

@@ -13,7 +13,9 @@ use rand::{RngExt, SeedableRng, rngs::StdRng};
 use crate::{
     config::WrapnfoldModelConfig,
     domain::{NUM_AMINO_ACIDS, wrap_torus},
-    proteinchains::{AminoAcidDistribution, DihedralAngleChain, DihedralSincosChain},
+    proteinchains::{
+        AminoAcidDistribution, DihedralAngleChain, DihedralSincosChain, lengths_tensor_to_mask,
+    },
 };
 
 const INPUT_DIM: usize = 4 + 4 + NUM_AMINO_ACIDS;
@@ -290,6 +292,7 @@ impl WrapnfoldModel {
         for (stage, &scale) in schedule.iter().enumerate() {
             let stage_len = full_len.div_ceil(scale);
             let down_aa = amino_acid_distribution.downsample(scale);
+            let stage_mask = lengths_tensor_to_mask(&down_aa.lengths, stage_len, &dev);
             let prev_aligned = previous.slice_length(stage_len);
             let previous_sincos = prev_aligned.sincos();
             let k_tensor = Tensor::<1, Int>::full([b], scale as i64, &dev);
@@ -313,7 +316,7 @@ impl WrapnfoldModel {
                     &down_aa,
                     t_tensor,
                     k_tensor.clone(),
-                    None,
+                    Some(&stage_mask),
                     cfg_scale,
                 );
                 x_t = DihedralAngleChain {

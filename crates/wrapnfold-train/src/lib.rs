@@ -258,7 +258,11 @@ pub fn run_training(config: TrainConfig, device: Device) -> Result<()> {
     let valid_loader =
         inference_batch_loader(valid, config.batch_size, config.chain_length, device);
 
-    let effective_batch = (config.batch_size * config.grad_accumulation.max(1)).max(1);
+    // Burn's gradient accumulation sums gradients instead of averaging, so scale LR by 1/accum.
+    let accum = config.grad_accumulation.max(1);
+    let effective_batch = (config.batch_size * accum).max(1);
+    let scaled_lr = config.learning_rate / accum as f64;
+    let scaled_min_lr = config.min_lr / accum as f64;
     let steps_per_epoch = train_len.div_ceil(effective_batch).max(1);
     let total_steps = (steps_per_epoch * config.epochs.max(1)).max(1);
     let warmup_steps = config.warmup_steps.min(total_steps.saturating_sub(1));
@@ -267,13 +271,13 @@ pub fn run_training(config: TrainConfig, device: Device) -> Result<()> {
         SequentialLrSchedulerConfig::new(
             vec![
                 LrSchedulerConfig::Linear(LinearLrSchedulerConfig::new(
-                    config.learning_rate * 0.01,
-                    config.learning_rate,
+                    scaled_lr * 0.01,
+                    scaled_lr,
                     warmup_steps,
                 )),
                 LrSchedulerConfig::Cosine(
-                    CosineAnnealingLrSchedulerConfig::new(config.learning_rate, decay_steps)
-                        .with_min_lr(config.min_lr),
+                    CosineAnnealingLrSchedulerConfig::new(scaled_lr, decay_steps)
+                        .with_min_lr(scaled_min_lr),
                 ),
             ],
             vec![warmup_steps],
@@ -281,8 +285,8 @@ pub fn run_training(config: TrainConfig, device: Device) -> Result<()> {
         .init()
         .map_err(|e| anyhow::anyhow!("Failed to initialize LR scheduler: {e}"))?
     } else {
-        CosineAnnealingLrSchedulerConfig::new(config.learning_rate, total_steps)
-            .with_min_lr(config.min_lr)
+        CosineAnnealingLrSchedulerConfig::new(scaled_lr, total_steps)
+            .with_min_lr(scaled_min_lr)
             .init()
             .map_err(|e| anyhow::anyhow!("Failed to initialize LR scheduler: {e}"))?
     };
