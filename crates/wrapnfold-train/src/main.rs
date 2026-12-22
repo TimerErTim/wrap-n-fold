@@ -38,6 +38,9 @@ struct TrainArgs {
     #[arg(long, default_value_t = 4)]
     batch_size: usize,
 
+    #[arg(long, default_value_t = 1)]
+    grad_accumulation: usize,
+
     #[arg(long, default_value_t = 512)]
     chain_length: usize,
 
@@ -46,6 +49,15 @@ struct TrainArgs {
 
     #[arg(long, default_value_t = 3e-4)]
     lr: f64,
+
+    #[arg(long, default_value_t = 1e-5)]
+    min_lr: f64,
+
+    #[arg(long, default_value_t = 200)]
+    warmup_steps: usize,
+
+    #[arg(long, default_value_t = 1.0)]
+    grad_clip_norm: f32,
 
     #[arg(long, default_value_t = 0.1)]
     cfg_dropout_prob: f64,
@@ -70,9 +82,13 @@ fn main() -> Result<()> {
                 log_dir: args.log_dir,
                 seed: args.seed,
                 batch_size: args.batch_size,
+                grad_accumulation: args.grad_accumulation,
                 chain_length: args.chain_length,
                 epochs: args.epochs,
                 learning_rate: args.lr,
+                min_lr: args.min_lr,
+                warmup_steps: args.warmup_steps,
+                grad_clip_norm: args.grad_clip_norm,
                 cfg_dropout_prob: args.cfg_dropout_prob,
                 prev_jitter_std: args.prev_jitter_std,
                 inference_steps: args.inference_steps,

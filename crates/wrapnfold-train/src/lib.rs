@@ -10,10 +10,16 @@ use std::{
 
 use anyhow::Result;
 use burn::{
+    data::dataset::Dataset,
     module::Module,
     optim::{
         AdamWConfig, GradientsParams, ModuleOptimizer,
-        lr_scheduler::module_lr_scheduler::ModuleLearningRate,
+        grad_clipping::GradientClippingConfig,
+        lr_scheduler::{
+            LrSchedulerConfig, cosine::CosineAnnealingLrSchedulerConfig,
+            linear::LinearLrSchedulerConfig, module_lr_scheduler::ModuleLearningRate,
+            sequential::SequentialLrSchedulerConfig,
+        },
     },
     tensor::Device,
     train::{
@@ -54,9 +60,13 @@ pub struct TrainConfig {
     pub log_dir: PathBuf,
     pub seed: u64,
     pub batch_size: usize,
+    pub grad_accumulation: usize,
     pub chain_length: usize,
     pub epochs: usize,
     pub learning_rate: f64,
+    pub min_lr: f64,
+    pub warmup_steps: usize,
+    pub grad_clip_norm: f32,
     pub cfg_dropout_prob: f64,
     pub prev_jitter_std: f32,
     pub inference_steps: usize,
@@ -73,9 +83,13 @@ impl Default for TrainConfig {
             log_dir: PathBuf::from("out/tensorboard-logs"),
             seed: 42,
             batch_size: 4,
+            grad_accumulation: 1,
             chain_length: 512,
             epochs: 1000,
             learning_rate: 3e-4,
+            min_lr: 1e-5,
+            warmup_steps: 200,
+            grad_clip_norm: 1.0,
             cfg_dropout_prob: 0.1,
             prev_jitter_std: 0.1,
             inference_steps: 4,
@@ -222,10 +236,16 @@ pub fn run_training(config: TrainConfig, device: Device) -> Result<()> {
         config.seed.wrapping_add(1_000_003),
         step_counter,
     );
-    let optim = AdamWConfig::new().init();
+    let optim = AdamWConfig::new()
+        .with_grad_clipping(
+            (config.grad_clip_norm > 0.0)
+                .then_some(GradientClippingConfig::Norm(config.grad_clip_norm)),
+        )
+        .init();
 
     let (train, valid) =
         load_train_test_split(config.data_folder.clone(), ClusterLevel::CATH, 0.8, &mut rng)?;
+    let train_len = train.len();
     let train_loader = train_batch_loader(
         train,
         config.seed,
@@ -237,6 +257,35 @@ pub fn run_training(config: TrainConfig, device: Device) -> Result<()> {
     );
     let valid_loader =
         inference_batch_loader(valid, config.batch_size, config.chain_length, device);
+
+    let effective_batch = (config.batch_size * config.grad_accumulation.max(1)).max(1);
+    let steps_per_epoch = train_len.div_ceil(effective_batch).max(1);
+    let total_steps = (steps_per_epoch * config.epochs.max(1)).max(1);
+    let warmup_steps = config.warmup_steps.min(total_steps.saturating_sub(1));
+    let lr_scheduler = if warmup_steps > 0 {
+        let decay_steps = (total_steps - warmup_steps).max(1);
+        SequentialLrSchedulerConfig::new(
+            vec![
+                LrSchedulerConfig::Linear(LinearLrSchedulerConfig::new(
+                    config.learning_rate * 0.01,
+                    config.learning_rate,
+                    warmup_steps,
+                )),
+                LrSchedulerConfig::Cosine(
+                    CosineAnnealingLrSchedulerConfig::new(config.learning_rate, decay_steps)
+                        .with_min_lr(config.min_lr),
+                ),
+            ],
+            vec![warmup_steps],
+        )
+        .init()
+        .map_err(|e| anyhow::anyhow!("Failed to initialize LR scheduler: {e}"))?
+    } else {
+        CosineAnnealingLrSchedulerConfig::new(config.learning_rate, total_steps)
+            .with_min_lr(config.min_lr)
+            .init()
+            .map_err(|e| anyhow::anyhow!("Failed to initialize LR scheduler: {e}"))?
+    };
 
     let checkpointing = ComposedCheckpointingStrategy::builder()
         .add(KeepLastNCheckpoints::new(2))
@@ -275,11 +324,15 @@ pub fn run_training(config: TrainConfig, device: Device) -> Result<()> {
         .metric_valid_numeric(RamaZMetric::new())
         .num_epochs(config.epochs);
 
+    if config.grad_accumulation > 1 {
+        training = training.grads_accumulation(config.grad_accumulation);
+    }
+
     if let Some(epoch) = config.resume {
         training = training.checkpoint(epoch);
     }
 
-    let learner = Learner::new(learner_model, optim, config.learning_rate);
+    let learner = Learner::new(learner_model, optim, lr_scheduler);
     let _result = training.launch(learner);
     Ok(())
 }
