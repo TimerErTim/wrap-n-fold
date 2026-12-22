@@ -332,7 +332,10 @@ pub fn run_training(config: TrainConfig, device: Device) -> Result<()> {
 
     #[cfg(feature = "cuda")]
     {
-        training = training.metric_train(burn::train::metric::CudaMetric::new());
+        let cuda_metric = burn::train::metric::CudaMetric::new();
+        training = training
+            .metric_train(cuda_metric.clone())
+            .metric_valid(cuda_metric);
     }
 
     if config.grad_accumulation > 1 {
