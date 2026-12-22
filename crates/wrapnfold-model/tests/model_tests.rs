@@ -140,7 +140,7 @@ fn dihedral_sincos_roundtrip_and_scaling() {
         4,
         &dev,
     );
-    padded_chain.lengths = vec![2];
+    padded_chain.lengths = Tensor::<1, Int>::full([1], 2i64, &dev);
     let masked_down = padded_chain.downsample(4);
     let md: Vec<f32> = masked_down.angles.to_data().try_to_vec().unwrap();
     assert!(approx_eq(md[0], 0.5, 1e-4));
@@ -249,7 +249,8 @@ fn model_coarsity_schedule_step_cfg_and_run() {
 
     let cond = model.step(noised.clone(), prev.clone(), &aa, t.clone(), k.clone(), Some(&mask));
     assert_eq!(cond.angles.dims(), [2, 16, 2]);
-    assert_eq!(cond.lengths, vec![16, 12]);
+    let cond_lengths: Vec<i64> = cond.lengths.to_data().iter::<i64>().collect();
+    assert_eq!(cond_lengths, vec![16, 12]);
 
     let cfg1 = model.step_cfg(noised, prev, &aa, t, k, Some(&mask), 1.0);
     let c1: Vec<f32> = cond.angles.to_data().try_to_vec().unwrap();

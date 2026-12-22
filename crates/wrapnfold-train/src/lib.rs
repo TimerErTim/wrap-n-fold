@@ -381,8 +381,15 @@ fn evaluate_batch(
     };
     let mut count = 0usize;
 
+    let target_lengths: Vec<usize> = target
+        .lengths
+        .to_data()
+        .iter::<i64>()
+        .map(|v| v.max(0) as usize)
+        .collect();
+
     for b in 0..batch_size {
-        let valid_len = target.lengths.get(b).copied().unwrap_or(0).min(seq_len);
+        let valid_len = target_lengths.get(b).copied().unwrap_or(0).min(seq_len);
         if valid_len == 0 {
             continue;
         }

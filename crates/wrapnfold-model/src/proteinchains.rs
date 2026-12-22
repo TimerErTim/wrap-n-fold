@@ -15,7 +15,7 @@ use crate::domain::{
 pub struct DihedralAngleChain {
     pub angles: Tensor<3>,
     pub goarsity: Tensor<1, Int>,
-    pub lengths: Vec<usize>,
+    pub lengths: Tensor<1, Int>,
 }
 
 impl DihedralAngleChain {
@@ -25,15 +25,7 @@ impl DihedralAngleChain {
         length_mask: &Tensor<2, Bool>,
         goarsity: Tensor<1, Int>,
     ) -> Self {
-        let lengths = length_mask
-            .clone()
-            .int()
-            .sum_dim(1)
-            .squeeze_dim::<1>(1)
-            .to_data()
-            .iter::<i64>()
-            .map(|v| v.max(0) as usize)
-            .collect();
+        let lengths = length_mask.clone().int().sum_dim(1).squeeze_dim::<1>(1);
         Self {
             angles: wrap_torus(angles),
             goarsity,
@@ -49,7 +41,7 @@ impl DihedralAngleChain {
                 device,
             ),
             goarsity: Tensor::ones([batch_size], device),
-            lengths: vec![chain_length; batch_size],
+            lengths: Tensor::full([batch_size], chain_length as i64, device),
         }
     }
 
@@ -59,7 +51,10 @@ impl DihedralAngleChain {
         device: &Device,
     ) -> Self {
         let batch_size = dihedrals.len();
-        let lengths = dihedrals.iter().map(|chain| chain.len().min(chain_length)).collect();
+        let lengths_vec: Vec<i64> = dihedrals
+            .iter()
+            .map(|chain| chain.len().min(chain_length) as i64)
+            .collect();
         let data: Vec<f32> = dihedrals
             .into_iter()
             .flat_map(|chain| {
@@ -73,6 +68,7 @@ impl DihedralAngleChain {
 
         let angles = Tensor::<1>::from_data(data.as_slice(), device)
             .reshape([batch_size, chain_length, 2]);
+        let lengths = Tensor::<1, Int>::from_data(TensorData::new(lengths_vec, [batch_size]), device);
         Self {
             angles,
             goarsity: Tensor::ones([batch_size], device),
@@ -84,7 +80,7 @@ impl DihedralAngleChain {
         Self {
             angles: Tensor::zeros([batch_size, chain_length, 2], device),
             goarsity: Tensor::ones([batch_size], device),
-            lengths: vec![chain_length; batch_size],
+            lengths: Tensor::full([batch_size], chain_length as i64, device),
         }
     }
 
@@ -101,7 +97,7 @@ impl DihedralAngleChain {
         let chunks = l.div_ceil(window);
         let padded_len = chunks * window;
 
-        let mask = lengths_to_mask(&self.lengths, l, &device)
+        let mask = lengths_tensor_to_mask(&self.lengths, l, &device)
             .float()
             .unsqueeze_dim::<3>(2);
 
@@ -128,7 +124,11 @@ impl DihedralAngleChain {
 
         let down_angles = mean_sin.atan2(mean_cos);
         let goarsity = self.goarsity.clone().mul_scalar(window as i64);
-        let lengths = self.lengths.iter().map(|&len| len.div_ceil(window)).collect();
+        let lengths = self
+            .lengths
+            .clone()
+            .add_scalar((window - 1) as i64)
+            .div_scalar(window as i64);
         Self {
             angles: down_angles,
             goarsity,
@@ -148,7 +148,7 @@ impl DihedralAngleChain {
             .repeat_dim(2, scale)
             .reshape([b, l * scale, c]);
         let goarsity = self.goarsity.clone().div_scalar(scale as i64);
-        let lengths = self.lengths.iter().map(|&len| len * scale).collect();
+        let lengths = self.lengths.clone().mul_scalar(scale as i64);
         Self {
             angles,
             goarsity,
@@ -167,7 +167,7 @@ impl DihedralAngleChain {
             let pad = Tensor::zeros([b, target_len - l, 2], &self.angles.device());
             Tensor::cat(vec![self.angles.clone(), pad], 1)
         };
-        let lengths = self.lengths.iter().map(|&len| len.min(target_len)).collect();
+        let lengths = self.lengths.clone().clamp_max(target_len as i64);
         Self {
             angles,
             goarsity: self.goarsity.clone(),
@@ -179,7 +179,7 @@ impl DihedralAngleChain {
         Self {
             angles: self.angles.to_device(device),
             goarsity: self.goarsity.to_device(device),
-            lengths: self.lengths,
+            lengths: self.lengths.to_device(device),
         }
     }
 }
@@ -210,19 +210,16 @@ pub struct DihedralSincosChain {
 
 impl From<DihedralAngleChain> for DihedralSincosChain {
     fn from(chain: DihedralAngleChain) -> Self {
-        let device = chain.angles.device();
         let angles = chain.angles;
         let [b, l, _] = angles.dims();
         let sin = angles.clone().sin();
         let cos = angles.cos();
         let vectors = Tensor::stack::<4>(vec![sin, cos], 3).reshape([b, l, 4]);
-        let lens_i64: Vec<i64> = chain.lengths.iter().map(|&len| len as i64).collect();
-        let lengths = Tensor::<1, Int>::from_data(TensorData::new(lens_i64, [b]), &device);
 
         Self {
             vectors,
             goarsity: chain.goarsity,
-            lengths,
+            lengths: chain.lengths,
         }
     }
 }
@@ -234,17 +231,10 @@ impl DihedralSincosChain {
         let sin = pairs.clone().slice(s![.., .., .., 0..1]).squeeze_dim::<3>(3);
         let cos = pairs.slice(s![.., .., .., 1..2]).squeeze_dim::<3>(3);
         let angles = sin.atan2(cos);
-        let lens_data = self.lengths.to_data();
-        let lengths = lens_data
-            .try_to_vec::<i64>()
-            .unwrap_or_else(|_| vec![l as i64; b])
-            .into_iter()
-            .map(|v| v.max(0) as usize)
-            .collect();
         DihedralAngleChain {
             angles,
             goarsity: self.goarsity.clone(),
-            lengths,
+            lengths: self.lengths.clone(),
         }
     }
 

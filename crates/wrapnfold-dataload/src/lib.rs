@@ -501,7 +501,7 @@ impl Batcher<LoadedStructure, TrainBatch> for TrainBatcher {
                 target_angles: DihedralAngleChain {
                     angles: zeros_2.clone(),
                     goarsity: one_i,
-                    lengths: vec![0],
+                    lengths: Tensor::<1, Int>::zeros([1], device),
                 },
                 target_velocity: zeros_2,
                 target_selfdistance: ChainBackboneDistances {
@@ -520,6 +520,9 @@ impl Batcher<LoadedStructure, TrainBatch> for TrainBatcher {
         let k_f32: Vec<f32> = k_vals.iter().map(|&k| k as f32).collect();
         let k_int = Tensor::<1, Int>::from_data(TensorData::new(k_i64, [batch_size]), device);
         let lens_i64: Vec<i64> = eff_lengths.iter().map(|&l| l as i64).collect();
+
+        let lens_tensor =
+            Tensor::<1, Int>::from_data(TensorData::new(lens_i64, [batch_size]), device);
 
         let x1_padded: Vec<Tensor<3>> = prepared
             .iter()
@@ -550,17 +553,17 @@ impl Batcher<LoadedStructure, TrainBatch> for TrainBatcher {
         let x1_angles = DihedralAngleChain {
             angles: Tensor::cat(x1_padded, 0),
             goarsity: k_int.clone(),
-            lengths: eff_lengths.clone(),
+            lengths: lens_tensor.clone(),
         };
         let prev_angles = DihedralAngleChain {
             angles: Tensor::cat(prev_padded, 0),
             goarsity: k_int.clone(),
-            lengths: eff_lengths.clone(),
+            lengths: lens_tensor.clone(),
         };
         let aa_distr = AminoAcidDistribution {
             probabilities: Tensor::cat(aa_padded, 0),
             goarsity: k_int.clone(),
-            lengths: Tensor::<1, Int>::from_data(TensorData::new(lens_i64, [batch_size]), device),
+            lengths: lens_tensor.clone(),
         };
 
         let t_tensor = Tensor::<1>::from_data(TensorData::from(t_vals.as_slice()), device);
@@ -569,7 +572,7 @@ impl Batcher<LoadedStructure, TrainBatch> for TrainBatcher {
         let xt_angles = DihedralAngleChain {
             angles: interpolate_torus_tensor(x0_batch.angles, x1_angles.angles.clone(), t_bcast),
             goarsity: k_int,
-            lengths: eff_lengths.clone(),
+            lengths: lens_tensor,
         };
 
         let length_mask = lengths_to_mask(eff_lengths.as_slice(), chain_length, device);
@@ -586,7 +589,7 @@ impl Batcher<LoadedStructure, TrainBatch> for TrainBatcher {
                     let single_chain = DihedralAngleChain {
                         angles: single_angles,
                         goarsity: Tensor::ones([1], device),
-                        lengths: vec![s.eff_len],
+                        lengths: Tensor::full([1], s.eff_len as i64, device),
                     };
                     ChainBackboneCoordinates::from_torsion_angled_chain(single_chain)
                 };
@@ -656,7 +659,7 @@ impl Batcher<LoadedStructure, InferenceBatch> for InferenceBatcher {
                 target_angles: DihedralAngleChain {
                     angles: Tensor::zeros([1, 1, 2], device),
                     goarsity: Tensor::<1, Int>::ones([1], device),
-                    lengths: vec![0],
+                    lengths: Tensor::<1, Int>::zeros([1], device),
                 },
                 target_selfdistance: ChainBackboneDistances {
                     distances: Tensor::zeros([1, 3, 3], device),
