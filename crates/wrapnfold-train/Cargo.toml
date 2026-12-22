@@ -6,7 +6,7 @@ default-run = "wrapnfold-train"
 
 [features]
 default = ["flex"]
-cuda = ["burn/cuda", "burn/autotune", "burn/fusion", "dep:llvm-sys"]
+cuda = ["burn/cuda", "burn/autotune", "burn/fusion", "burn/metrics", "dep:llvm-sys", "dep:systemstat"]
 flex = ["burn/flex", "burn/simd", "burn/x86-v4"]
 
 [dependencies]
@@ -24,3 +24,5 @@ rustc-hash = { workspace = true }
 anyhow = { workspace = true }
 # Pin below 231.0.6, which breaks pliron-llvm 0.19.0 under disable-alltargets-init.
 llvm-sys = { version = "=231.0.5", optional = true }
+# Pin below 0.2.8, which breaks burn-train 0.22.1 cpu_temp.rs (!Sync RefCell).
+systemstat = { version = "=0.2.7", optional = true }

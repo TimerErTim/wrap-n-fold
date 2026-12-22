@@ -182,6 +182,98 @@ impl DihedralAngleChain {
             lengths: self.lengths.to_device(device),
         }
     }
+
+    /// Reconstructs `(N, CA, C)` backbone coordinates and formats each batch item as a PDB string
+    /// suitable for visualization in PyMOL. Uses `"ALA"` when `amino_acids` is `None` or masked.
+    pub fn to_pdb_strings(
+        &self,
+        amino_acids: Option<&AminoAcidDistribution>,
+        chain_id: char,
+    ) -> Vec<String> {
+        let [batch_size, seq_len, _] = self.angles.dims();
+        let coords: Vec<f32> = ChainBackboneCoordinates::from_torsion_angled_chain(self.clone())
+            .coordinates
+            .to_data()
+            .try_to_vec()
+            .unwrap_or_default();
+        let lengths: Vec<usize> = self
+            .lengths
+            .to_data()
+            .iter::<i64>()
+            .map(|v| v.max(0) as usize)
+            .collect();
+        let aa_probs: Option<Vec<f32>> = amino_acids.map(|aa| {
+            aa.probabilities
+                .to_data()
+                .try_to_vec()
+                .unwrap_or_default()
+        });
+        let aa_seq_len = amino_acids.map(|aa| aa.chain_length()).unwrap_or(0);
+
+        let atoms = [(" N  ", "N"), (" CA ", "C"), (" C  ", "C")];
+        let mut pdbs = Vec::with_capacity(batch_size);
+
+        for b in 0..batch_size {
+            let valid_len = lengths.get(b).copied().unwrap_or(seq_len).min(seq_len);
+            let mut out = String::with_capacity(valid_len * 3 * 81 + 16);
+            let coord_base = b * seq_len * 3 * 3;
+            let mut serial = 1usize;
+            let mut last_res_name = "ALA";
+
+            for i in 0..valid_len {
+                let res_name = aa_probs
+                    .as_ref()
+                    .and_then(|probs| {
+                        if i >= aa_seq_len {
+                            return None;
+                        }
+                        let start = (b * aa_seq_len + i) * NUM_AMINO_ACIDS;
+                        let slice = probs.get(start..start + NUM_AMINO_ACIDS)?;
+                        let (max_idx, &max_val) = slice
+                            .iter()
+                            .enumerate()
+                            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))?;
+                        (max_val > 0.0).then(|| AminoAcid::from_index(max_idx).three_letter())
+                    })
+                    .unwrap_or("ALA");
+                last_res_name = res_name;
+                let res_seq = (i + 1) % 10000;
+
+                for (atom_idx, &(atom_name, element)) in atoms.iter().enumerate() {
+                    let base = coord_base + (i * 3 + atom_idx) * 3;
+                    let (x, y, z) = (coords[base], coords[base + 1], coords[base + 2]);
+                    let line = format!(
+                        "ATOM  {:>5} {:<4} {:>3} {}{:>4}    {:>8.3}{:>8.3}{:>8.3}  1.00  0.00          {:>2}\n",
+                        serial % 100000,
+                        atom_name,
+                        res_name,
+                        chain_id,
+                        res_seq,
+                        x,
+                        y,
+                        z,
+                        element
+                    );
+                    out.push_str(&line);
+                    serial += 1;
+                }
+            }
+
+            if valid_len > 0 {
+                out.push_str(&format!(
+                    "TER   {:>5}      {:>3} {}{:>4}\n",
+                    serial % 100000,
+                    last_res_name,
+                    chain_id,
+                    valid_len % 10000
+                ));
+            }
+            out.push_str("END\n");
+            pdbs.push(out);
+        }
+
+        pdbs
+    }
 }
 
 impl Sub<DihedralAngleChain> for DihedralAngleChain {
