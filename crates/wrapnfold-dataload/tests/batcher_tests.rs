@@ -1,6 +1,6 @@
 use burn::{data::dataloader::batcher::Batcher, tensor::Device};
 use structscope_core::{InputFormat, ParseOptions, parse_str};
-use wrapnfold_dataload::{DomainListItem, LoadedChain, LoadedStructure, TrainBatcher};
+use wrapnfold_dataload::{DomainListItem, InferenceBatcher, LoadedChain, LoadedStructure, TrainBatcher};
 use wrapnfold_model::domain::AminoAcid;
 
 fn make_structure(len: usize) -> LoadedStructure {
@@ -77,6 +77,20 @@ fn train_batcher_applies_cfg_dropout_deterministically() {
     let batch = batcher.batch(vec![make_structure(16)], &dev);
     let probs: Vec<f32> = batch.aa_distr.probabilities.to_data().try_to_vec().unwrap();
     assert!(probs.iter().all(|&p| p == 0.0));
+}
+
+#[test]
+fn inference_batcher_uses_variable_length_without_randomness() {
+    let dev = Device::flex();
+    let batcher = InferenceBatcher::new(32);
+    let batch = batcher.batch(vec![make_structure(10), make_structure(24)], &dev);
+
+    assert_eq!(batch.batch_size, 2);
+    assert_eq!(batch.chain_length, 24);
+    assert_eq!(batch.aa_distr.probabilities.dims(), [2, 24, 20]);
+    assert_eq!(batch.x_angles.angles.dims(), [2, 24, 2]);
+    assert_eq!(batch.x_selfdistances.distances.dims(), [2, 72, 72]);
+    assert_eq!(batch.length_mask.dims(), [2, 24]);
 }
 
 #[test]

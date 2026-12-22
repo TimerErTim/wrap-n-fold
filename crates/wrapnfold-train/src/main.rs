@@ -50,6 +50,9 @@ struct TrainArgs {
     #[arg(long, default_value_t = 0.1)]
     cfg_dropout_prob: f64,
 
+    #[arg(long, default_value_t = 4)]
+    inference_steps: usize,
+
     #[arg(long)]
     resume: Option<usize>,
 }
@@ -68,6 +71,7 @@ fn main() -> Result<()> {
                 epochs: args.epochs,
                 learning_rate: args.lr,
                 cfg_dropout_prob: args.cfg_dropout_prob,
+                inference_steps: args.inference_steps,
                 resume: args.resume,
                 model_config: WrapnfoldModelConfig::default(),
                 loss_config: LossConfig::default(),

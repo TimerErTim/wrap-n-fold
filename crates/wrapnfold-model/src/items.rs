@@ -4,12 +4,15 @@ use crate::proteinchains::{
     AminoAcidDistribution, ChainBackboneDistances, DihedralAngleChain, DihedralSincosChain,
 };
 
+#[derive(Debug, Clone)]
 pub struct InferenceBatch {
-    pub amino_acid_distribution: AminoAcidDistribution,
-    pub previous: DihedralAngleChain,
-    pub noised: DihedralAngleChain,
-    pub t: f64,
-    pub k: usize,
+    pub aa_distr: AminoAcidDistribution,
+    pub x_angles: DihedralAngleChain,
+    pub x_selfdistances: ChainBackboneDistances,
+
+    pub length_mask: Tensor<2, Bool>,
+    pub batch_size: usize,
+    pub chain_length: usize,
 }
 
 #[derive(Debug, Clone)]

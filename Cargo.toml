@@ -32,3 +32,6 @@ opt-level = 3
 
 [profile.test.package."*"]
 opt-level = 3
+
+[patch.crates-io]
+cubecl-cpp = { path = "patches/cubecl-cpp" }

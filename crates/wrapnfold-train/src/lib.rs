@@ -23,11 +23,13 @@ use burn::{
     },
 };
 use rand::{SeedableRng, rngs::StdRng};
-use wrapnfold_dataload::{ClusterLevel, load_train_test_split, train_batch_loader};
+use wrapnfold_dataload::{
+    ClusterLevel, inference_batch_loader, load_train_test_split, train_batch_loader,
+};
 use wrapnfold_model::{
     config::{LossConfig, WrapnfoldModelConfig},
     domain::AminoAcid,
-    items::TrainBatch,
+    items::{InferenceBatch, TrainBatch},
     loss::compute_loss,
     metrics::{StructureMetrics, evaluate_structure},
     model::WrapnfoldModel,
@@ -40,9 +42,9 @@ pub mod metrics;
 use logger::TensorboardLogger;
 use metrics::{
     BackboneRmsdMetric, CaRmsdMetric, ClashLossMetric, ClashRateMetric, DihedralMaeMetric,
-    DihedralRmseMetric, DistogramLossMetric, GeodesicLossMetric, LddtMetric, RamaAllowedMetric,
-    RamaFavoredMetric, RamaOutlierMetric, RamaZMetric, TmScoreMetric, TotalLossMetric,
-    WrapnfoldStepOutput,
+    DihedralRmseMetric, DistogramLossMetric, GeodesicLossMetric, InferenceStepOutput, LddtMetric,
+    RamaAllowedMetric, RamaFavoredMetric, RamaOutlierMetric, RamaZMetric, TmScoreMetric,
+    TotalLossMetric, TrainStepOutput,
 };
 
 #[derive(Debug, Clone)]
@@ -56,6 +58,7 @@ pub struct TrainConfig {
     pub epochs: usize,
     pub learning_rate: f64,
     pub cfg_dropout_prob: f64,
+    pub inference_steps: usize,
     pub resume: Option<usize>,
     pub model_config: WrapnfoldModelConfig,
     pub loss_config: LossConfig,
@@ -73,6 +76,7 @@ impl Default for TrainConfig {
             epochs: 1000,
             learning_rate: 3e-4,
             cfg_dropout_prob: 0.1,
+            inference_steps: 4,
             resume: None,
             model_config: WrapnfoldModelConfig::default(),
             loss_config: LossConfig::default(),
@@ -87,6 +91,8 @@ pub struct WrapnfoldLearnerModel {
     #[module(skip)]
     loss_config: LossConfig,
     #[module(skip)]
+    inference_steps: usize,
+    #[module(skip)]
     step_counter: Arc<AtomicUsize>,
 }
 
@@ -94,17 +100,24 @@ impl WrapnfoldLearnerModel {
     pub fn new(
         model: WrapnfoldModel,
         loss_config: LossConfig,
+        inference_steps: usize,
         step_counter: Arc<AtomicUsize>,
     ) -> Self {
         step_counter.store(model.train_step(), Ordering::Relaxed);
         Self {
             model,
             loss_config,
+            inference_steps,
             step_counter,
         }
     }
+}
 
-    pub fn forward_loss(&self, batch: TrainBatch, with_metrics: bool) -> WrapnfoldStepOutput {
+impl TrainStep for WrapnfoldLearnerModel {
+    type Input = TrainBatch;
+    type Output = TrainStepOutput;
+
+    fn step(&self, batch: Self::Input) -> TrainOutput<Self::Output> {
         let pred = self.model.step(
             batch.x_t,
             batch.x_k_pred,
@@ -120,26 +133,14 @@ impl WrapnfoldLearnerModel {
             &batch.length_mask,
             &self.loss_config,
         );
-        let structure_metrics = with_metrics.then(|| {
-            evaluate_first_sample(&pred, &batch.x_angles, &batch.aa_distr, &self.loss_config)
-        });
-        WrapnfoldStepOutput {
-            total_loss: losses.total_loss.mean(),
+        let total_loss = losses.total_loss.mean();
+        let grads = total_loss.backward();
+        let output = TrainStepOutput {
+            total_loss,
             geodesic_loss: losses.geodesic_loss.mean(),
             distogram_loss: losses.distogram_loss.mean(),
             clash_loss: losses.clash_loss.mean(),
-            structure_metrics,
-        }
-    }
-}
-
-impl TrainStep for WrapnfoldLearnerModel {
-    type Input = TrainBatch;
-    type Output = WrapnfoldStepOutput;
-
-    fn step(&self, item: Self::Input) -> TrainOutput<Self::Output> {
-        let output = self.forward_loss(item, false);
-        let grads = output.total_loss.backward();
+        };
         TrainOutput::new(self, grads, output)
     }
 
@@ -156,11 +157,30 @@ impl TrainStep for WrapnfoldLearnerModel {
 }
 
 impl InferenceStep for WrapnfoldLearnerModel {
-    type Input = TrainBatch;
-    type Output = WrapnfoldStepOutput;
+    type Input = InferenceBatch;
+    type Output = InferenceStepOutput;
 
-    fn step(&self, item: Self::Input) -> Self::Output {
-        self.forward_loss(item, true)
+    fn step(&self, batch: Self::Input) -> Self::Output {
+        let pred = self
+            .model
+            .run(&batch.aa_distr, self.inference_steps.max(1), 1.0)
+            .slice_length(batch.chain_length);
+        let losses = compute_loss(
+            &pred,
+            &batch.x_angles,
+            &batch.x_selfdistances,
+            &batch.length_mask,
+            &self.loss_config,
+        );
+        let structure_metrics =
+            evaluate_first_sample(&pred, &batch.x_angles, &batch.aa_distr, &self.loss_config);
+        InferenceStepOutput {
+            total_loss: losses.total_loss.mean(),
+            geodesic_loss: losses.geodesic_loss.mean(),
+            distogram_loss: losses.distogram_loss.mean(),
+            clash_loss: losses.clash_loss.mean(),
+            structure_metrics,
+        }
     }
 }
 
@@ -170,7 +190,12 @@ pub fn run_training(config: TrainConfig, device: Device) -> Result<()> {
     let step_counter = tb.step_counter();
 
     let model = WrapnfoldModel::new(&config.model_config, &device);
-    let learner_model = WrapnfoldLearnerModel::new(model, config.loss_config.clone(), step_counter);
+    let learner_model = WrapnfoldLearnerModel::new(
+        model,
+        config.loss_config.clone(),
+        config.inference_steps,
+        step_counter,
+    );
     let optim = AdamWConfig::new().init();
 
     let (train, valid) =
@@ -183,14 +208,8 @@ pub fn run_training(config: TrainConfig, device: Device) -> Result<()> {
         config.cfg_dropout_prob,
         device.clone(),
     );
-    let valid_loader = train_batch_loader(
-        valid,
-        config.seed + 1,
-        config.batch_size,
-        config.max_chain_length,
-        0.0,
-        device,
-    );
+    let valid_loader =
+        inference_batch_loader(valid, config.batch_size, config.max_chain_length, device);
 
     let checkpointing = ComposedCheckpointingStrategy::builder()
         .add(KeepLastNCheckpoints::new(2))

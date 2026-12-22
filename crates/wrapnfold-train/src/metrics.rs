@@ -13,15 +13,29 @@ use burn::{
 use wrapnfold_model::metrics::StructureMetrics;
 
 #[derive(Debug, Clone)]
-pub struct WrapnfoldStepOutput {
+pub struct TrainStepOutput {
     pub total_loss: Tensor<1>,
     pub geodesic_loss: Tensor<1>,
     pub distogram_loss: Tensor<1>,
     pub clash_loss: Tensor<1>,
-    pub structure_metrics: Option<StructureMetrics>,
 }
 
-impl ItemLazy for WrapnfoldStepOutput {
+impl ItemLazy for TrainStepOutput {
+    fn sync(self) -> Result<Self, ExecutionError> {
+        Ok(self)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct InferenceStepOutput {
+    pub total_loss: Tensor<1>,
+    pub geodesic_loss: Tensor<1>,
+    pub distogram_loss: Tensor<1>,
+    pub clash_loss: Tensor<1>,
+    pub structure_metrics: StructureMetrics,
+}
+
+impl ItemLazy for InferenceStepOutput {
     fn sync(self) -> Result<Self, ExecutionError> {
         Ok(self)
     }
@@ -58,10 +72,7 @@ impl ScalarMetricState {
 
     fn format_entry(&self, val: f64) -> SerializedEntry {
         let avg = self.avg();
-        let unit_suffix = self
-            .unit
-            .map(|u| format!(" {u}"))
-            .unwrap_or_default();
+        let unit_suffix = self.unit.map(|u| format!(" {u}")).unwrap_or_default();
         let formatted = format!(
             "epoch {}{unit_suffix} - batch {}{unit_suffix}",
             format_float(avg, 4),
@@ -92,14 +103,98 @@ impl ScalarMetricState {
     }
 }
 
-macro_rules! define_scalar_metric {
+macro_rules! define_loss_metric {
+    ($metric:ident, $input:ident, $name:literal, $extract:expr) => {
+        pub struct $input(pub f64);
+
+        impl Adaptor<$input> for TrainStepOutput {
+            fn adapt(&self) -> $input {
+                let f: fn(&Tensor<1>) -> f64 = |t| t.clone().into_scalar::<f32>() as f64;
+                $input(f($extract(&self.total_loss, &self.geodesic_loss, &self.distogram_loss, &self.clash_loss)))
+            }
+        }
+
+        impl Adaptor<$input> for InferenceStepOutput {
+            fn adapt(&self) -> $input {
+                let f: fn(&Tensor<1>) -> f64 = |t| t.clone().into_scalar::<f32>() as f64;
+                $input(f($extract(&self.total_loss, &self.geodesic_loss, &self.distogram_loss, &self.clash_loss)))
+            }
+        }
+
+        #[derive(Debug, Clone)]
+        pub struct $metric {
+            state: ScalarMetricState,
+        }
+
+        impl Default for $metric {
+            fn default() -> Self {
+                Self::new()
+            }
+        }
+
+        impl $metric {
+            pub fn new() -> Self {
+                Self {
+                    state: ScalarMetricState::new($name, None, false),
+                }
+            }
+        }
+
+        impl Metric for $metric {
+            type Input = $input;
+
+            fn name(&self) -> MetricName {
+                Arc::new(self.state.name.to_string())
+            }
+
+            fn attributes(&self) -> MetricAttributes {
+                self.state.attributes()
+            }
+
+            fn update(
+                &mut self,
+                item: &Self::Input,
+                _metadata: &MetricMetadata,
+            ) -> Result<SerializedEntry, TensorReadError> {
+                Ok(self.state.push(item.0))
+            }
+
+            fn compute(&mut self) -> Result<SerializedEntry, TensorReadError> {
+                Ok(self.state.format_entry(self.state.avg()))
+            }
+
+            fn clear(&mut self) {
+                self.state.clear();
+            }
+        }
+
+        impl Numeric for $metric {
+            fn value(&self) -> Option<NumericEntry> {
+                (self.state.count > 0).then_some(NumericEntry::Value(self.state.last))
+            }
+
+            fn running_value(&self) -> Option<NumericEntry> {
+                (self.state.count > 0).then_some(NumericEntry::Aggregated {
+                    aggregated_value: self.state.avg(),
+                    count: self.state.count,
+                })
+            }
+
+            fn final_value(&self) -> NumericEntry {
+                NumericEntry::Final(self.state.avg())
+            }
+        }
+    };
+}
+
+macro_rules! define_structure_metric {
     ($metric:ident, $input:ident, $name:literal, $unit:expr, $higher_is_better:expr, $extract:expr) => {
         pub struct $input(pub f64);
 
-        impl Adaptor<$input> for WrapnfoldStepOutput {
+        impl Adaptor<$input> for InferenceStepOutput {
             fn adapt(&self) -> $input {
-                let f: fn(&WrapnfoldStepOutput) -> f64 = $extract;
-                $input(f(self))
+                let f: fn(&StructureMetrics) -> f64 = $extract;
+                $input(f(&self.structure_metrics))
             }
         }
 
@@ -169,122 +264,10 @@ macro_rules! define_scalar_metric {
     };
 }
 
-macro_rules! define_structure_metric {
-    ($metric:ident, $input:ident, $name:literal, $unit:expr, $higher_is_better:expr, $extract:expr) => {
-        pub struct $input(pub Option<f64>);
-
-        impl Adaptor<$input> for WrapnfoldStepOutput {
-            fn adapt(&self) -> $input {
-                let f: fn(&StructureMetrics) -> f64 = $extract;
-                $input(self.structure_metrics.as_ref().map(f))
-            }
-        }
-
-        #[derive(Debug, Clone)]
-        pub struct $metric {
-            state: ScalarMetricState,
-        }
-
-        impl Default for $metric {
-            fn default() -> Self {
-                Self::new()
-            }
-        }
-
-        impl $metric {
-            pub fn new() -> Self {
-                Self {
-                    state: ScalarMetricState::new($name, $unit, $higher_is_better),
-                }
-            }
-        }
-
-        impl Metric for $metric {
-            type Input = $input;
-
-            fn name(&self) -> MetricName {
-                Arc::new(self.state.name.to_string())
-            }
-
-            fn attributes(&self) -> MetricAttributes {
-                self.state.attributes()
-            }
-
-            fn update(
-                &mut self,
-                item: &Self::Input,
-                _metadata: &MetricMetadata,
-            ) -> Result<SerializedEntry, TensorReadError> {
-                match item.0 {
-                    Some(v) => Ok(self.state.push(v)),
-                    None => Ok(SerializedEntry::not_available(self.state.unit)),
-                }
-            }
-
-            fn compute(&mut self) -> Result<SerializedEntry, TensorReadError> {
-                if self.state.count == 0 {
-                    Ok(SerializedEntry::not_available(self.state.unit))
-                } else {
-                    Ok(self.state.format_entry(self.state.avg()))
-                }
-            }
-
-            fn clear(&mut self) {
-                self.state.clear();
-            }
-        }
-
-        impl Numeric for $metric {
-            fn value(&self) -> Option<NumericEntry> {
-                (self.state.count > 0).then_some(NumericEntry::Value(self.state.last))
-            }
-
-            fn running_value(&self) -> Option<NumericEntry> {
-                (self.state.count > 0).then_some(NumericEntry::Aggregated {
-                    aggregated_value: self.state.avg(),
-                    count: self.state.count,
-                })
-            }
-
-            fn final_value(&self) -> NumericEntry {
-                NumericEntry::Final(self.state.avg())
-            }
-        }
-    };
-}
-
-define_scalar_metric!(
-    TotalLossMetric,
-    TotalLossInput,
-    "total_loss",
-    None,
-    false,
-    |o| o.total_loss.clone().into_scalar::<f32>() as f64
-);
-define_scalar_metric!(
-    GeodesicLossMetric,
-    GeodesicLossInput,
-    "geodesic_loss",
-    None,
-    false,
-    |o| o.geodesic_loss.clone().into_scalar::<f32>() as f64
-);
-define_scalar_metric!(
-    DistogramLossMetric,
-    DistogramLossInput,
-    "distogram_loss",
-    None,
-    false,
-    |o| o.distogram_loss.clone().into_scalar::<f32>() as f64
-);
-define_scalar_metric!(
-    ClashLossMetric,
-    ClashLossInput,
-    "clash_loss",
-    None,
-    false,
-    |o| o.clash_loss.clone().into_scalar::<f32>() as f64
-);
+define_loss_metric!(TotalLossMetric, TotalLossInput, "total_loss", |t, _g, _d, _c| t);
+define_loss_metric!(GeodesicLossMetric, GeodesicLossInput, "geodesic_loss", |_t, g, _d, _c| g);
+define_loss_metric!(DistogramLossMetric, DistogramLossInput, "distogram_loss", |_t, _g, d, _c| d);
+define_loss_metric!(ClashLossMetric, ClashLossInput, "clash_loss", |_t, _g, _d, c| c);
 
 define_structure_metric!(CaRmsdMetric, CaRmsdInput, "ca_rmsd", Some("Å"), false, |m| m.ca_rmsd as f64);
 define_structure_metric!(
