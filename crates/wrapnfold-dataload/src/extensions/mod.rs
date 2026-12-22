@@ -50,7 +50,7 @@ impl<D: Dataset<I>, I: Send + Sync, O: Send + Sync, M: BetterMapper<I, O>> Datas
     }
     
     fn get(&self, index: usize) -> Result<O, DatasetError> {
-        self.dataset.get(index).map(|item| self.mapper.map(item)).flatten()
+        self.dataset.get(index).and_then(|item| self.mapper.map(item))
     }
 }
 

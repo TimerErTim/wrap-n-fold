@@ -6,11 +6,6 @@ rust = "nightly"
 TENSORBOARD_LOG_DIR = "{{ config_root }}/out/tensorboard-logs"
 DATA_DIR = "{{ config_root }}/data"
 
-[tasks."build"]
-description = "Build all workspace crates with CUDA support in release mode"
-dir = "{{ config_root }}"
-run = "cargo build --release --workspace --features depixy-train/cuda"
-
 [tasks."prepare:dataset"]
 description = "Prepare the dataset for training by downloading and extracting"
 dir = "{{ config_root }}"
@@ -25,48 +20,27 @@ tar -xzf - -C {{ env.DATA_DIR }}/cath-dataset-nonredundant-S40 --strip-component
 """
 
 [tasks."test"]
-description = "Run fast CPU workspace tests in release mode"
+description = "Run workspace tests in release mode"
 dir = "{{ config_root }}"
 run = "cargo test --release --workspace"
 
 [tasks."test:cuda"]
-description = "Run CUDA integration tests on depixy-model and depixy-train in release mode"
+description = "Run CUDA tests on wrapnfold-train in release mode"
 dir = "{{ config_root }}"
-run = "cargo test --release -p depixy-model -p depixy-train --features cuda -- --test-threads=1"
+run = "cargo test --release -p wrapnfold-train --features cuda -- --test-threads=1"
 
-[tasks."data:cache"]
-description = "Pre-extract clean native-filtered .dpxc clips to local disk for fast training"
+[tasks."inspect:dataset"]
+description = "Inspect CATH train/test splits and sample batches"
 dir = "{{ config_root }}"
-run = 'cargo run --release -p depixy-train -- prepare-cache "$@"'
+run = "cargo run --release -p wrapnfold-train --bin inspect_dataset"
 
 [tasks."train"]
-description = "Run CUDA depixelizer training (forwards extra CLI args)"
+description = "Run CUDA training (forwards extra CLI args)"
 dir = "{{ config_root }}"
-run = 'cargo run --release -p depixy-train --features cuda -- train "$@"'
-
-[tasks."train:smoke"]
-description = "Run bounded CUDA training smoke validation"
-dir = "{{ config_root }}"
-run = "cargo run --release -p depixy-train --features cuda -- train --max-steps 120 --warmup-steps 8 --lr 3e-4 --lr-cycle-steps 600 --image-size 192 --val-every 30 --checkpoint-every 40 --tb-image-every 30"
-
-[tasks."train:quality"]
-description = "Run CUDA quality training against out/clip-cache in release mode"
-dir = "{{ config_root }}"
-run = 'cargo run --release -p depixy-train --features cuda -- train --cache-dir out/clip-cache "$@"'
-
-[tasks."train:stage2"]
-description = "Run CUDA Stage 2 fine-tuning (PatchGAN + 320px cache warm-started from Stage 1 best) in release mode"
-dir = "{{ config_root }}"
-run = 'cargo run --release -p depixy-train --features cuda -- train --cache-dir out/clip-cache-320 --init-weights out/checkpoints/quality/model_best.bpk --checkpoint-dir out/checkpoints/stage2 "$@"'
-
-[tasks."uncensor"]
-description = "Uncensor a movie file with a trained DepixyNet checkpoint in release mode"
-dir = "{{ config_root }}"
-raw_args = true
-run = 'cargo run --release -p depixy-train --bin depixy-uncensor --features cuda -- "$@"'
+run = 'cargo run --release -p wrapnfold-train --features cuda -- train "$@"'
 
 [tasks."run:tensorboard"]
-description = "Run TensorBoard to visualize training metrics and depixelation samples"
+description = "Run TensorBoard to visualize training metrics"
 dir = "{{ config_root }}"
 raw = true
 raw_args = true

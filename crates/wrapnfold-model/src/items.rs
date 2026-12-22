@@ -1,30 +1,32 @@
 use burn::{Tensor, tensor::Bool};
 
-use crate::proteinchains::{AminoAcidDistribution, ChainBackboneDistances, DihedralAngleChain, DihedralSincosChain};
+use crate::proteinchains::{
+    AminoAcidDistribution, ChainBackboneDistances, DihedralAngleChain, DihedralSincosChain,
+};
 
+#[derive(Debug, Clone)]
 pub struct InferenceBatch {
-    pub amino_acid_distribution: AminoAcidDistribution,
-    pub previous: DihedralAngleChain,
-    pub noised: DihedralAngleChain,
-    pub t: f64,
-    pub k: u32,
+    pub aa_distr: AminoAcidDistribution,
+    pub target_angles: DihedralAngleChain,
+    pub target_selfdistance: ChainBackboneDistances,
+
+    pub length_mask: Tensor<2, Bool>,
+    pub batch_size: usize,
+    pub chain_length: usize,
 }
 
 #[derive(Debug, Clone)]
 pub struct TrainBatch {
-    // Inputs
     pub aa_distr: AminoAcidDistribution,
     pub x_t: DihedralSincosChain,
-    /// Already upscaled to the same scale as x_t
     pub x_k_pred: DihedralSincosChain,
     pub t: Tensor<1>,
     pub k: Tensor<1>,
 
-    // Targets
-    pub x_angles: DihedralAngleChain,
-    pub x_selfdistances: ChainBackboneDistances,
+    pub target_angles: DihedralAngleChain,
+    pub target_velocity: Tensor<3>,
+    pub target_selfdistance: ChainBackboneDistances,
 
-    // Metadata
     pub length_mask: Tensor<2, Bool>,
     pub batch_size: usize,
     pub chain_length: usize,

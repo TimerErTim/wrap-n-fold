@@ -1,39 +1,483 @@
-//! Training, checkpointing, and validation utilities for `wrapnfold`.
+//! Training, evaluation, and TensorBoard logging for `wrapnfold`.
 
-use std::path::PathBuf;
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 
-use burn::{tensor::Device, train::{EarlyStoppingStrategy, SupervisedTraining}};
+use anyhow::Result;
+use burn::{
+    data::dataset::Dataset,
+    module::Module,
+    optim::{
+        AdamWConfig, GradientsParams, ModuleOptimizer,
+        grad_clipping::GradientClippingConfig,
+        lr_scheduler::{
+            LrSchedulerConfig, cosine::CosineAnnealingLrSchedulerConfig,
+            linear::LinearLrSchedulerConfig, module_lr_scheduler::ModuleLearningRate,
+            sequential::SequentialLrSchedulerConfig,
+        },
+    },
+    tensor::Device,
+    train::{
+        InferenceStep, Learner, SupervisedTraining, TrainOutput, TrainStep,
+        checkpoint::{ComposedCheckpointingStrategy, KeepLastNCheckpoints, MetricCheckpointingStrategy},
+        metric::store::{Aggregate, Direction, Split},
+    },
+};
 use rand::{SeedableRng, rngs::StdRng};
-use wrapnfold_dataload::{load_train_test_split, train_batch_loader};
-use wrapnfold_model::model::WrapnfoldModel;
-mod logger;
+use wrapnfold_dataload::{
+    ClusterLevel, inference_batch_loader, load_train_test_split, train_batch_loader,
+};
+use wrapnfold_model::{
+    config::{LossConfig, WrapnfoldModelConfig},
+    domain::{AminoAcid, implied_clean_angles},
+    items::{InferenceBatch, TrainBatch},
+    loss::{compute_basic_loss, compute_step_loss},
+    metrics::{RamaStats, StructureMetrics, evaluate_structure},
+    model::WrapnfoldModel,
+    proteinchains::{ChainBackboneCoordinates, DihedralAngleChain},
+};
 
+pub mod logger;
+pub mod metrics;
+
+use logger::TensorboardLogger;
+use metrics::{
+    AngularMaeMetric, AngularRmseMetric, BackboneRmsdMetric, CaRmsdMetric, ClashLossMetric,
+    ClashRateMetric, DistogramLossMetric, GeodesicLossMetric, InferenceStepOutput, LddtMetric,
+    RamaAllowedMetric, RamaFavoredMetric, RamaOutlierMetric, RamaZMetric, TmScoreMetric,
+    TotalLossMetric, TrainStepOutput, VelocityMseLossMetric,
+};
+
+#[derive(Debug, Clone)]
 pub struct TrainConfig {
-    data_folder: PathBuf,
-    checkpoint_folder: PathBuf,
-    seed: u64,
-    batch_size: usize,
-    gradient_accumulation: usize,
-    chain_length: usize,
+    pub data_folder: PathBuf,
+    pub checkpoint_dir: PathBuf,
+    pub log_dir: PathBuf,
+    pub seed: u64,
+    pub batch_size: usize,
+    pub grad_accumulation: usize,
+    pub chain_length: usize,
+    pub epochs: usize,
+    pub learning_rate: f64,
+    pub min_lr: f64,
+    pub warmup_steps: usize,
+    pub grad_clip_norm: f32,
+    pub cfg_dropout_prob: f64,
+    pub prev_jitter_std: f32,
+    pub inference_steps: usize,
+    pub resume: Option<usize>,
+    pub model_config: WrapnfoldModelConfig,
+    pub loss_config: LossConfig,
+}
+
+impl Default for TrainConfig {
+    fn default() -> Self {
+        Self {
+            data_folder: PathBuf::from("data/cath-dataset-nonredundant-S40"),
+            checkpoint_dir: PathBuf::from("out/checkpoints/default"),
+            log_dir: PathBuf::from("out/tensorboard-logs"),
+            seed: 42,
+            batch_size: 4,
+            grad_accumulation: 1,
+            chain_length: 512,
+            epochs: 1000,
+            learning_rate: 3e-4,
+            min_lr: 1e-5,
+            warmup_steps: 200,
+            grad_clip_norm: 1.0,
+            cfg_dropout_prob: 0.1,
+            prev_jitter_std: 0.1,
+            inference_steps: 4,
+            resume: None,
+            model_config: WrapnfoldModelConfig::default(),
+            loss_config: LossConfig::default(),
+        }
+    }
+}
+
+/// Wrapper binding `WrapnfoldModel` to loss config and the shared logger step counter.
+#[derive(Debug, Module)]
+pub struct WrapnfoldLearnerModel {
+    pub model: WrapnfoldModel,
+    #[module(skip)]
+    loss_config: LossConfig,
+    #[module(skip)]
+    inference_steps: usize,
+    #[module(skip)]
+    valid_seed: u64,
+    #[module(skip)]
+    step_counter: Arc<AtomicUsize>,
+}
+
+impl WrapnfoldLearnerModel {
+    pub fn new(
+        model: WrapnfoldModel,
+        loss_config: LossConfig,
+        inference_steps: usize,
+        valid_seed: u64,
+        step_counter: Arc<AtomicUsize>,
+    ) -> Self {
+        step_counter.store(model.train_step(), Ordering::Relaxed);
+        Self {
+            model,
+            loss_config,
+            inference_steps,
+            valid_seed,
+            step_counter,
+        }
+    }
+}
+
+impl TrainStep for WrapnfoldLearnerModel {
+    type Input = TrainBatch;
+    type Output = TrainStepOutput;
+
+    fn step(&self, batch: Self::Input) -> TrainOutput<Self::Output> {
+        let xt_angles = batch.x_t.to_angle_chain();
+        let v_pred = self.model.step(
+            batch.x_t,
+            batch.x_k_pred,
+            &batch.aa_distr,
+            batch.t.clone(),
+            batch.k.int(),
+            Some(&batch.length_mask),
+        );
+        let implied_angles = DihedralAngleChain::new(
+            implied_clean_angles(xt_angles.angles, v_pred.angles.clone(), batch.t),
+            &batch.length_mask,
+            xt_angles.goarsity,
+        );
+        let losses = compute_step_loss(
+            &v_pred.angles,
+            &batch.target_velocity,
+            &implied_angles,
+            &batch.target_angles,
+            &batch.target_selfdistance,
+            &batch.length_mask,
+            &self.loss_config,
+        );
+        let total_loss = losses.total_loss.mean();
+        let grads = total_loss.backward();
+        let output = TrainStepOutput {
+            total_loss,
+            velocity_mse_loss: losses.velocity_mse_loss.mean(),
+            geodesic_loss: losses.geodesic_loss.mean(),
+            distogram_loss: losses.distogram_loss.mean(),
+            clash_loss: losses.clash_loss.mean(),
+        };
+        TrainOutput::new(self, grads, output)
+    }
+
+    fn optimize(
+        mut self,
+        optim: &mut ModuleOptimizer,
+        lr_module: ModuleLearningRate,
+        grads: GradientsParams,
+    ) -> Self {
+        let next_step = self.model.increment_train_step();
+        self.step_counter.store(next_step, Ordering::Relaxed);
+        optim.step(lr_module, self, grads)
+    }
+}
+
+impl InferenceStep for WrapnfoldLearnerModel {
+    type Input = InferenceBatch;
+    type Output = InferenceStepOutput;
+
+    fn step(&self, batch: Self::Input) -> Self::Output {
+        let pred = self
+            .model
+            .run(
+                &batch.aa_distr,
+                self.inference_steps.max(1),
+                1.0,
+                self.valid_seed,
+            )
+            .slice_length(batch.chain_length);
+        let losses = compute_basic_loss(
+            &pred,
+            &batch.target_angles,
+            &batch.target_selfdistance,
+            &batch.length_mask,
+            &self.loss_config,
+        );
+        let structure_metrics =
+            evaluate_batch(&pred, &batch.target_angles, &batch.aa_distr, &self.loss_config);
+        InferenceStepOutput {
+            geodesic_loss: losses.geodesic_loss.mean(),
+            distogram_loss: losses.distogram_loss.mean(),
+            clash_loss: losses.clash_loss.mean(),
+            structure_metrics,
+        }
+    }
 }
 
 pub fn run_training(config: TrainConfig, device: Device) -> Result<()> {
     let mut rng = StdRng::seed_from_u64(config.seed);
-    let model = WrapnfoldModel::new(&device);
+    let tb = TensorboardLogger::new(&config.log_dir)?;
+    let step_counter = tb.step_counter();
 
-    let (train, test) = load_train_test_split(config.data_folder, 
-        wrapnfold_dataload::ClusterLevel::CATH, 0.8, &mut rng)?;
+    let model_device = if device.is_autodiff() {
+        device.clone()
+    } else {
+        device.clone().autodiff()
+    };
+    let model = WrapnfoldModel::new(&config.model_config, &model_device);
+    let learner_model = WrapnfoldLearnerModel::new(
+        model,
+        config.loss_config.clone(),
+        config.inference_steps,
+        config.seed.wrapping_add(1_000_003),
+        step_counter,
+    );
+    let optim = AdamWConfig::new()
+        .with_grad_clipping(
+            (config.grad_clip_norm > 0.0)
+                .then_some(GradientClippingConfig::Norm(config.grad_clip_norm)),
+        )
+        .init();
 
-    let mut training = SupervisedTraining::new(
-        config.checkpoint_folder, 
-        train_batch_loader(train, config.seed, config.batch_size, config.chain_length, device), 
-        dataloader_valid
-    ).num_epochs(10000)
-    .early_stopping(EarlyStoppingStrategy::);
+    let (train, valid) =
+        load_train_test_split(config.data_folder.clone(), ClusterLevel::CATH, 0.8, &mut rng)?;
+    let train_len = train.len();
+    let train_loader = train_batch_loader(
+        train,
+        config.seed,
+        config.batch_size,
+        config.chain_length,
+        config.cfg_dropout_prob,
+        config.prev_jitter_std,
+        device.clone(),
+    );
+    let valid_loader =
+        inference_batch_loader(valid, config.batch_size, config.chain_length, device);
 
-    if config.gradient_accumulation > 1 {
-        training = training.grads_accumulation(config.gradient_accumulation);
+    // Burn's gradient accumulation sums gradients instead of averaging, so scale LR by 1/accum.
+    let accum = config.grad_accumulation.max(1);
+    let effective_batch = (config.batch_size * accum).max(1);
+    let scaled_lr = config.learning_rate / accum as f64;
+    let scaled_min_lr = config.min_lr / accum as f64;
+    let steps_per_epoch = train_len.div_ceil(effective_batch).max(1);
+    let total_steps = (steps_per_epoch * config.epochs.max(1)).max(1);
+    let warmup_steps = config.warmup_steps.min(total_steps.saturating_sub(1));
+    let lr_scheduler = if warmup_steps > 0 {
+        let decay_steps = (total_steps - warmup_steps).max(1);
+        SequentialLrSchedulerConfig::new(
+            vec![
+                LrSchedulerConfig::Linear(LinearLrSchedulerConfig::new(
+                    scaled_lr * 0.01,
+                    scaled_lr,
+                    warmup_steps,
+                )),
+                LrSchedulerConfig::Cosine(
+                    CosineAnnealingLrSchedulerConfig::new(scaled_lr, decay_steps)
+                        .with_min_lr(scaled_min_lr),
+                ),
+            ],
+            vec![warmup_steps],
+        )
+        .init()
+        .map_err(|e| anyhow::anyhow!("Failed to initialize LR scheduler: {e}"))?
+    } else {
+        CosineAnnealingLrSchedulerConfig::new(scaled_lr, total_steps)
+            .with_min_lr(scaled_min_lr)
+            .init()
+            .map_err(|e| anyhow::anyhow!("Failed to initialize LR scheduler: {e}"))?
+    };
+
+    let checkpointing = ComposedCheckpointingStrategy::builder()
+        .add(KeepLastNCheckpoints::new(2))
+        .add(MetricCheckpointingStrategy::new(
+            &GeodesicLossMetric::new(),
+            Aggregate::Mean,
+            Direction::Lowest,
+            Split::Valid,
+        ))
+        .build();
+
+    let mut training = SupervisedTraining::new(&config.checkpoint_dir, train_loader, valid_loader)
+        .with_application_logger(None)
+        .with_metric_logger(tb)
+        .with_default_checkpointers()
+        .with_checkpointing_strategy(checkpointing)
+        .metric_train_numeric(TotalLossMetric::new())
+        .metric_train_numeric(VelocityMseLossMetric::new())
+        .metric_train_numeric(GeodesicLossMetric::new())
+        .metric_train_numeric(DistogramLossMetric::new())
+        .metric_train_numeric(ClashLossMetric::new())
+        .metric_valid_numeric(GeodesicLossMetric::new())
+        .metric_valid_numeric(DistogramLossMetric::new())
+        .metric_valid_numeric(ClashLossMetric::new())
+        .metric_valid_numeric(CaRmsdMetric::new())
+        .metric_valid_numeric(BackboneRmsdMetric::new())
+        .metric_valid_numeric(TmScoreMetric::new())
+        .metric_valid_numeric(LddtMetric::new())
+        .metric_valid_numeric(AngularMaeMetric::new())
+        .metric_valid_numeric(AngularRmseMetric::new())
+        .metric_valid_numeric(ClashRateMetric::new())
+        .metric_valid_numeric(RamaFavoredMetric::new())
+        .metric_valid_numeric(RamaAllowedMetric::new())
+        .metric_valid_numeric(RamaOutlierMetric::new())
+        .metric_valid_numeric(RamaZMetric::new())
+        .num_epochs(config.epochs);
+
+    if config.grad_accumulation > 1 {
+        training = training.grads_accumulation(config.grad_accumulation);
     }
 
+    if let Some(epoch) = config.resume {
+        training = training.checkpoint(epoch);
+    }
+
+    let learner = Learner::new(learner_model, optim, lr_scheduler);
+    let _result = training.launch(learner);
     Ok(())
+}
+
+fn evaluate_batch(
+    pred: &wrapnfold_model::proteinchains::DihedralAngleChain,
+    target: &wrapnfold_model::proteinchains::DihedralAngleChain,
+    aa: &wrapnfold_model::proteinchains::AminoAcidDistribution,
+    loss_cfg: &LossConfig,
+) -> StructureMetrics {
+    let [batch_size, seq_len, _] = target.angles.dims();
+    let pred_vals: Vec<f32> = pred.angles.to_data().try_to_vec().unwrap_or_default();
+    let target_vals: Vec<f32> = target.angles.to_data().try_to_vec().unwrap_or_default();
+    let aa_probs: Vec<f32> = aa.probabilities.to_data().try_to_vec().unwrap_or_default();
+
+    let pred_coords_vec: Vec<f32> =
+        ChainBackboneCoordinates::from_torsion_angled_chain(pred.clone())
+            .coordinates
+            .to_data()
+            .try_to_vec()
+            .unwrap_or_default();
+    let target_coords_vec: Vec<f32> =
+        ChainBackboneCoordinates::from_torsion_angled_chain(target.clone())
+            .coordinates
+            .to_data()
+            .try_to_vec()
+            .unwrap_or_default();
+
+    let mut acc = StructureMetrics {
+        ca_rmsd: 0.0,
+        backbone_rmsd: 0.0,
+        tm_score: 0.0,
+        lddt: 0.0,
+        angular_mae_deg: 0.0,
+        angular_rmse_deg: 0.0,
+        clash_rate: 0.0,
+        ramachandran: RamaStats {
+            favored_pct: 0.0,
+            allowed_pct: 0.0,
+            outlier_pct: 0.0,
+            total: 0,
+            rama_z: 0.0,
+        },
+    };
+    let mut count = 0usize;
+
+    let target_lengths: Vec<usize> = target
+        .lengths
+        .to_data()
+        .iter::<i64>()
+        .map(|v| v.max(0) as usize)
+        .collect();
+
+    for b in 0..batch_size {
+        let valid_len = target_lengths.get(b).copied().unwrap_or(0).min(seq_len);
+        if valid_len == 0 {
+            continue;
+        }
+        let ang_base = b * seq_len * 2;
+        let aa_base = b * seq_len * 20;
+        let coord_base = b * seq_len * 3 * 3;
+
+        let pred_angles: Vec<(f32, f32)> = (0..valid_len)
+            .map(|i| (pred_vals[ang_base + i * 2], pred_vals[ang_base + i * 2 + 1]))
+            .collect();
+        let target_angles: Vec<(f32, f32)> = (0..valid_len)
+            .map(|i| (target_vals[ang_base + i * 2], target_vals[ang_base + i * 2 + 1]))
+            .collect();
+        let amino_acids: Vec<AminoAcid> = (0..valid_len)
+            .map(|i| {
+                let start = aa_base + i * 20;
+                let slice = &aa_probs[start..start + 20];
+                let (max_idx, &max_val) = slice
+                    .iter()
+                    .enumerate()
+                    .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
+                    .unwrap_or((20, &0.0));
+                if max_val > 0.0 {
+                    AminoAcid::from_index(max_idx)
+                } else {
+                    AminoAcid::Unknown
+                }
+            })
+            .collect();
+
+        let n_atoms = valid_len * 3;
+        let pred_backbone: Vec<[f32; 3]> = (0..n_atoms)
+            .map(|i| {
+                let idx = coord_base + i * 3;
+                [
+                    pred_coords_vec[idx],
+                    pred_coords_vec[idx + 1],
+                    pred_coords_vec[idx + 2],
+                ]
+            })
+            .collect();
+        let target_backbone: Vec<[f32; 3]> = (0..n_atoms)
+            .map(|i| {
+                let idx = coord_base + i * 3;
+                [
+                    target_coords_vec[idx],
+                    target_coords_vec[idx + 1],
+                    target_coords_vec[idx + 2],
+                ]
+            })
+            .collect();
+
+        let m = evaluate_structure(
+            &pred_angles,
+            &target_angles,
+            &pred_backbone,
+            &target_backbone,
+            &amino_acids,
+            loss_cfg.clash_threshold,
+        );
+        acc.ca_rmsd += m.ca_rmsd;
+        acc.backbone_rmsd += m.backbone_rmsd;
+        acc.tm_score += m.tm_score;
+        acc.lddt += m.lddt;
+        acc.angular_mae_deg += m.angular_mae_deg;
+        acc.angular_rmse_deg += m.angular_rmse_deg;
+        acc.clash_rate += m.clash_rate;
+        acc.ramachandran.favored_pct += m.ramachandran.favored_pct;
+        acc.ramachandran.allowed_pct += m.ramachandran.allowed_pct;
+        acc.ramachandran.outlier_pct += m.ramachandran.outlier_pct;
+        acc.ramachandran.total += m.ramachandran.total;
+        acc.ramachandran.rama_z += m.ramachandran.rama_z;
+        count += 1;
+    }
+
+    if count > 0 {
+        let inv = 1.0 / count as f32;
+        acc.ca_rmsd *= inv;
+        acc.backbone_rmsd *= inv;
+        acc.tm_score *= inv;
+        acc.lddt *= inv;
+        acc.angular_mae_deg *= inv;
+        acc.angular_rmse_deg *= inv;
+        acc.clash_rate *= inv;
+        acc.ramachandran.favored_pct *= inv;
+        acc.ramachandran.allowed_pct *= inv;
+        acc.ramachandran.outlier_pct *= inv;
+        acc.ramachandran.rama_z *= inv;
+    }
+    acc
 }
