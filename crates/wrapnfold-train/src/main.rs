@@ -39,7 +39,7 @@ struct TrainArgs {
     batch_size: usize,
 
     #[arg(long, default_value_t = 512)]
-    max_chain_length: usize,
+    chain_length: usize,
 
     #[arg(long, default_value_t = 1000)]
     epochs: usize,
@@ -67,7 +67,7 @@ fn main() -> Result<()> {
                 log_dir: args.log_dir,
                 seed: args.seed,
                 batch_size: args.batch_size,
-                max_chain_length: args.max_chain_length,
+                chain_length: args.chain_length,
                 epochs: args.epochs,
                 learning_rate: args.lr,
                 cfg_dropout_prob: args.cfg_dropout_prob,

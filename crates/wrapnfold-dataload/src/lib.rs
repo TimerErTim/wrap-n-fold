@@ -349,15 +349,15 @@ fn map_domain_list_to_loaded(
 
 pub struct TrainBatcher {
     rng: Arc<Mutex<StdRng>>,
-    max_chain_length: usize,
+    chain_length: usize,
     cfg_dropout_prob: f64,
 }
 
 impl TrainBatcher {
-    pub fn new(seed: u64, max_chain_length: usize, cfg_dropout_prob: f64) -> Self {
+    pub fn new(seed: u64, chain_length: usize, cfg_dropout_prob: f64) -> Self {
         Self {
             rng: Arc::new(Mutex::new(StdRng::seed_from_u64(seed))),
-            max_chain_length,
+            chain_length,
             cfg_dropout_prob,
         }
     }
@@ -393,12 +393,12 @@ impl Batcher<Result<LoadedStructure, String>, TrainBatch> for TrainBatcher {
             let Some(chain) = item.chains.first() else {
                 continue;
             };
-            let start = if chain.length > self.max_chain_length {
-                rng.random_range(0..=(chain.length - self.max_chain_length))
+            let start = if chain.length > self.chain_length {
+                rng.random_range(0..=(chain.length - self.chain_length))
             } else {
                 0
             };
-            let end = (start + self.max_chain_length).min(chain.length);
+            let end = (start + self.chain_length).min(chain.length);
             let actual_len = end - start;
 
             let k_idx = rng.random_range(0..goarsity_levels.len());
@@ -492,8 +492,7 @@ impl Batcher<Result<LoadedStructure, String>, TrainBatch> for TrainBatcher {
                 chain_length: 1,
             };
         }
-        let total_coarsity: usize = WrapnfoldModel::GOARSITY_FACTORS.iter().product();
-        let chain_length = self.max_chain_length.div_ceil(total_coarsity) * total_coarsity;
+        let chain_length = self.chain_length;
         let eff_lengths: Vec<usize> = prepared.iter().map(|s| s.eff_len).collect();
         let t_vals: Vec<f32> = prepared.iter().map(|s| s.t).collect();
         let k_vals: Vec<usize> = prepared.iter().map(|s| s.k).collect();
@@ -593,12 +592,12 @@ impl Batcher<Result<LoadedStructure, String>, TrainBatch> for TrainBatcher {
 }
 
 pub struct InferenceBatcher {
-    max_chain_length: usize,
+    chain_length: usize,
 }
 
 impl InferenceBatcher {
-    pub fn new(max_chain_length: usize) -> Self {
-        Self { max_chain_length }
+    pub fn new(chain_length: usize) -> Self {
+        Self { chain_length }
     }
 }
 
@@ -620,7 +619,7 @@ impl Batcher<Result<LoadedStructure, String>, InferenceBatch> for InferenceBatch
             let Some(chain) = item.chains.first() else {
                 continue;
             };
-            let len = chain.length.min(self.max_chain_length);
+            let len = chain.length.min(self.chain_length);
             coords_batch.push(chain.backbone_coordinates[..len * 3].to_vec());
             dihedrals_batch.push(chain.backbone_dihedrals[..len].to_vec());
             aa_batch.push(chain.amino_acids[..len].to_vec());
@@ -670,11 +669,11 @@ pub fn train_batch_loader(
     dataset: impl Dataset<Result<LoadedStructure, String>> + 'static,
     seed: u64,
     batch_size: usize,
-    max_chain_length: usize,
+    chain_length: usize,
     cfg_dropout_prob: f64,
     device: burn::prelude::Device,
 ) -> Arc<dyn DataLoader<TrainBatch>> {
-    DataLoaderBuilder::new(TrainBatcher::new(seed, max_chain_length, cfg_dropout_prob))
+    DataLoaderBuilder::new(TrainBatcher::new(seed, chain_length, cfg_dropout_prob))
         .num_workers(8)
         .shuffle(seed)
         .set_device(device)
@@ -685,10 +684,10 @@ pub fn train_batch_loader(
 pub fn inference_batch_loader(
     dataset: impl Dataset<Result<LoadedStructure, String>> + 'static,
     batch_size: usize,
-    max_chain_length: usize,
+    chain_length: usize,
     device: burn::prelude::Device,
 ) -> Arc<dyn DataLoader<InferenceBatch>> {
-    DataLoaderBuilder::new(InferenceBatcher::new(max_chain_length))
+    DataLoaderBuilder::new(InferenceBatcher::new(chain_length))
         .num_workers(8)
         .set_device(device)
         .batch_size(batch_size)

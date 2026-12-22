@@ -75,26 +75,33 @@ impl DihedralAngleChain {
             return self.clone();
         }
         let [b, l, c] = self.angles.dims();
+        let device = self.angles.device();
         let chunks = l.div_ceil(window);
         let padded_len = chunks * window;
 
-        let angles = if padded_len > l {
-            let pad = Tensor::zeros([b, padded_len - l, c], &self.angles.device());
-            Tensor::cat(vec![self.angles.clone(), pad], 1)
+        let mask = lengths_to_mask(&self.lengths, l, &device)
+            .float()
+            .unsqueeze_dim::<3>(2);
+
+        let (angles, mask) = if padded_len > l {
+            let angle_pad = Tensor::zeros([b, padded_len - l, c], &device);
+            let mask_pad = Tensor::zeros([b, padded_len - l, 1], &device);
+            (
+                Tensor::cat(vec![self.angles.clone(), angle_pad], 1),
+                Tensor::cat(vec![mask, mask_pad], 1),
+            )
         } else {
-            self.angles.clone()
+            (self.angles.clone(), mask)
         };
 
-        let mean_sin = angles
-            .clone()
-            .sin()
-            .reshape([b, chunks, window, c])
-            .mean_dim(2)
-            .squeeze_dim::<3>(2);
-        let mean_cos = angles
-            .cos()
-            .reshape([b, chunks, window, c])
-            .mean_dim(2)
+        let angles_chunked = angles.reshape([b, chunks, window, c]);
+        let mask_chunked = mask.reshape([b, chunks, window, 1]);
+        let valid_counts = mask_chunked.clone().sum_dim(2).clamp_min(1.0);
+
+        let mean_sin = ((angles_chunked.clone().sin() * mask_chunked.clone()).sum_dim(2)
+            / valid_counts.clone())
+        .squeeze_dim::<3>(2);
+        let mean_cos = ((angles_chunked.cos() * mask_chunked).sum_dim(2) / valid_counts)
             .squeeze_dim::<3>(2);
 
         let down_angles = mean_sin.atan2(mean_cos);
@@ -317,19 +324,29 @@ impl AminoAcidDistribution {
             return self.clone();
         }
         let [b, l, c] = self.probabilities.dims();
+        let device = self.probabilities.device();
         let chunks = l.div_ceil(window);
         let padded_len = chunks * window;
 
-        let probs = if padded_len > l {
-            let pad = Tensor::zeros([b, padded_len - l, c], &self.probabilities.device());
-            Tensor::cat(vec![self.probabilities.clone(), pad], 1)
+        let mask = lengths_tensor_to_mask(&self.lengths, l, &device)
+            .float()
+            .unsqueeze_dim::<3>(2);
+
+        let (probs, mask) = if padded_len > l {
+            let prob_pad = Tensor::zeros([b, padded_len - l, c], &device);
+            let mask_pad = Tensor::zeros([b, padded_len - l, 1], &device);
+            (
+                Tensor::cat(vec![self.probabilities.clone(), prob_pad], 1),
+                Tensor::cat(vec![mask, mask_pad], 1),
+            )
         } else {
-            self.probabilities.clone()
+            (self.probabilities.clone(), mask)
         };
 
-        let probabilities = probs
-            .reshape([b, chunks, window, c])
-            .mean_dim(2)
+        let probs_chunked = probs.reshape([b, chunks, window, c]);
+        let mask_chunked = mask.reshape([b, chunks, window, 1]);
+        let valid_counts = mask_chunked.clone().sum_dim(2).clamp_min(1.0);
+        let probabilities = ((probs_chunked * mask_chunked).sum_dim(2) / valid_counts)
             .squeeze_dim::<3>(2);
         let goarsity = self.goarsity.clone().mul_scalar(window as i64);
         let lengths = self
@@ -511,14 +528,21 @@ impl ChainBackboneDistances {
 }
 
 /// Returns a `[B, max_len]` boolean mask where `true` = valid residue, `false` = padding.
+pub fn lengths_tensor_to_mask(
+    lengths: &Tensor<1, Int>,
+    max_len: usize,
+    device: &Device,
+) -> Tensor<2, Bool> {
+    let positions = Tensor::<1, Int>::arange(0..max_len as i64, device).unsqueeze_dim::<2>(0);
+    positions.lower(lengths.clone().unsqueeze_dim::<2>(1))
+}
+
+/// Returns a `[B, max_len]` boolean mask where `true` = valid residue, `false` = padding.
 pub fn lengths_to_mask(lengths: &[usize], max_len: usize, device: &Device) -> Tensor<2, Bool> {
     let batch_size = lengths.len();
-    let positions =
-        Tensor::<1, Int>::arange(0..max_len as i64, device).unsqueeze_dim::<2>(0);
     let lens_i64: Vec<i64> = lengths.iter().map(|&l| l as i64).collect();
-    let lens = Tensor::<1, Int>::from_data(TensorData::new(lens_i64, [batch_size]), device)
-        .unsqueeze_dim::<2>(1);
-    positions.lower(lens)
+    let lens = Tensor::<1, Int>::from_data(TensorData::new(lens_i64, [batch_size]), device);
+    lengths_tensor_to_mask(&lens, max_len, device)
 }
 
 /// Expands a `[B, L]` residue mask into a `[B, 3*L, 3*L]` atom pair validity float mask.

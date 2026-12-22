@@ -102,6 +102,18 @@ fn amino_acid_distribution_handles_unknown_and_cfg_dropout() {
 
     let down = dist.downsample(2);
     assert_eq!(down.probabilities.dims(), [2, 2, NUM_AMINO_ACIDS]);
+
+    // [Ala, Val, 0, 0] with length=2 downsampled by 4 must yield [Ala: 0.5, Val: 0.5], not 0.25.
+    let short_aa = AminoAcidDistribution::from_vec(
+        vec![vec![AminoAcid::Ala, AminoAcid::Val]],
+        4,
+        &dev,
+    );
+    let short_down = short_aa.downsample(4);
+    assert_eq!(short_down.probabilities.dims(), [1, 1, NUM_AMINO_ACIDS]);
+    let sv: Vec<f32> = short_down.probabilities.to_data().try_to_vec().unwrap();
+    assert!(approx_eq(sv[AminoAcid::Ala as usize], 0.5, 1e-5));
+    assert!(approx_eq(sv[AminoAcid::Val as usize], 0.5, 1e-5));
 }
 
 #[test]
@@ -121,6 +133,18 @@ fn dihedral_sincos_roundtrip_and_scaling() {
     assert_eq!(down.angles.dims(), [1, 2, 2]);
     let up = down.upsample(2);
     assert_eq!(up.angles.dims(), [1, 4, 2]);
+
+    // Padded slots beyond length=2 must be ignored when downsampling by 4.
+    let mut padded_chain = DihedralAngleChain::from_dihedrals_vec(
+        vec![vec![(0.5, -0.5), (0.5, -0.5), (2.5, -2.5), (2.5, -2.5)]],
+        4,
+        &dev,
+    );
+    padded_chain.lengths = vec![2];
+    let masked_down = padded_chain.downsample(4);
+    let md: Vec<f32> = masked_down.angles.to_data().try_to_vec().unwrap();
+    assert!(approx_eq(md[0], 0.5, 1e-4));
+    assert!(approx_eq(md[1], -0.5, 1e-4));
 }
 
 #[test]

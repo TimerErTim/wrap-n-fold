@@ -41,10 +41,10 @@ fn make_structure(len: usize) -> LoadedStructure {
 }
 
 #[test]
-fn train_batcher_pads_to_fixed_chain_length_with_per_sample_coarsity() {
+fn train_batcher_pads_to_exact_chain_length_with_per_sample_coarsity() {
     let dev = Device::flex();
-    let max_chain_length = 20;
-    let batcher = TrainBatcher::new(7, max_chain_length, 0.0);
+    let chain_length = 20;
+    let batcher = TrainBatcher::new(7, chain_length, 0.0);
     let items = vec![
         Ok(make_structure(10)),
         Err(String::from("invalid")),
@@ -53,17 +53,17 @@ fn train_batcher_pads_to_fixed_chain_length_with_per_sample_coarsity() {
     let batch = batcher.batch(items, &dev);
 
     assert_eq!(batch.batch_size, 2);
-    let expected_len = 32; // 20 rounded up to multiple of total coarsity (16)
-    assert_eq!(batch.chain_length, expected_len);
-    assert_eq!(batch.x_t.vectors.dims(), [2, expected_len, 4]);
-    assert_eq!(batch.x_k_pred.vectors.dims(), [2, expected_len, 4]);
-    assert_eq!(batch.x_angles.angles.dims(), [2, expected_len, 2]);
+    // Exact configured length (no rounding up to multiple of coarsity)
+    assert_eq!(batch.chain_length, chain_length);
+    assert_eq!(batch.x_t.vectors.dims(), [2, chain_length, 4]);
+    assert_eq!(batch.x_k_pred.vectors.dims(), [2, chain_length, 4]);
+    assert_eq!(batch.x_angles.angles.dims(), [2, chain_length, 2]);
     assert_eq!(
         batch.x_selfdistances.distances.dims(),
-        [2, expected_len * 3, expected_len * 3]
+        [2, chain_length * 3, chain_length * 3]
     );
-    assert_eq!(batch.aa_distr.probabilities.dims(), [2, expected_len, 20]);
-    assert_eq!(batch.length_mask.dims(), [2, expected_len]);
+    assert_eq!(batch.aa_distr.probabilities.dims(), [2, chain_length, 20]);
+    assert_eq!(batch.length_mask.dims(), [2, chain_length]);
     assert_eq!(batch.t.dims(), [2]);
     assert_eq!(batch.k.dims(), [2]);
 }

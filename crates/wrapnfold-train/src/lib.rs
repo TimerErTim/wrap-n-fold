@@ -54,7 +54,7 @@ pub struct TrainConfig {
     pub log_dir: PathBuf,
     pub seed: u64,
     pub batch_size: usize,
-    pub max_chain_length: usize,
+    pub chain_length: usize,
     pub epochs: usize,
     pub learning_rate: f64,
     pub cfg_dropout_prob: f64,
@@ -72,7 +72,7 @@ impl Default for TrainConfig {
             log_dir: PathBuf::from("out/tensorboard-logs"),
             seed: 42,
             batch_size: 4,
-            max_chain_length: 512,
+            chain_length: 512,
             epochs: 1000,
             learning_rate: 3e-4,
             cfg_dropout_prob: 0.1,
@@ -219,12 +219,12 @@ pub fn run_training(config: TrainConfig, device: Device) -> Result<()> {
         train,
         config.seed,
         config.batch_size,
-        config.max_chain_length,
+        config.chain_length,
         config.cfg_dropout_prob,
         device.clone(),
     );
     let valid_loader =
-        inference_batch_loader(valid, config.batch_size, config.max_chain_length, device);
+        inference_batch_loader(valid, config.batch_size, config.chain_length, device);
 
     let checkpointing = ComposedCheckpointingStrategy::builder()
         .add(KeepLastNCheckpoints::new(2))
