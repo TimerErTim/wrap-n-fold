@@ -241,7 +241,8 @@ fn map_domain_list_to_loaded(
             structscope_core::InputFormat::Pdb,
             Some(path.display().to_string()),
             ParseOptions { keep_hetero: false },
-        ).unwrap();
+        )
+        .map_err(DatasetError::new)?;
 
         let dihedral_backbone = dihedral::backbone_dihedrals(&structure);
         let by_chain = dihedral_backbone.into_iter().fold(
@@ -251,29 +252,50 @@ fn map_domain_list_to_loaded(
                 acc
             },
         );
-        let chains = by_chain.into_values().map(|mut chain| {
-            let found_chain = structure.chains.iter().find(|structure_chain| structure_chain.id == chain.first().unwrap().chain_id).unwrap();
-            chain.sort_by_key(|item| item.seq_number);
-            let chain_length = chain.len();
-            let mut coordinates = Vec::with_capacity(chain_length * 3);
-            let mut amino_acids = Vec::with_capacity(chain_length);
-            let mut dihedrals = Vec::with_capacity(chain_length);
+        let chains = by_chain
+            .into_values()
+            .filter_map(|mut chain| {
+                let chain_id = chain.first()?.chain_id.clone();
+                let found_chain = structure.chains.iter().find(|c| c.id == chain_id)?;
+                chain.sort_by_key(|item| item.seq_number);
+                let mut coordinates = Vec::with_capacity(chain.len() * 3);
+                let mut amino_acids = Vec::with_capacity(chain.len());
+                let mut dihedrals = Vec::with_capacity(chain.len());
 
-            for angles in chain {
-                dihedrals.push((
-                    angles.phi.unwrap_or(0.0).to_radians() as f32,
-                    angles.psi.unwrap_or(0.0).to_radians() as f32,
-                ));
-                let found_residue = found_chain.residues.iter().find(|residue| residue.seq_number == angles.seq_number).unwrap().clone();
-                for atom_name in ["N", "CA", "C"] {
-                    let atom = found_residue.atoms.iter().find(|atom| atom.name == atom_name).unwrap();
-                    coordinates.push((atom.x as f32, atom.y as f32, atom.z as f32));
+                for angles in chain {
+                    let Some(found_residue) = found_chain
+                        .residues
+                        .iter()
+                        .find(|r| r.seq_number == angles.seq_number)
+                    else {
+                        continue;
+                    };
+                    let (Some(n), Some(ca), Some(c)) = (
+                        found_residue.atoms.iter().find(|a| a.name == "N"),
+                        found_residue.atoms.iter().find(|a| a.name == "CA"),
+                        found_residue.atoms.iter().find(|a| a.name == "C"),
+                    ) else {
+                        continue;
+                    };
+                    dihedrals.push((
+                        angles.phi.unwrap_or(0.0).to_radians() as f32,
+                        angles.psi.unwrap_or(0.0).to_radians() as f32,
+                    ));
+                    for atom in [n, ca, c] {
+                        coordinates.push((atom.x as f32, atom.y as f32, atom.z as f32));
+                    }
+                    amino_acids.push(AminoAcid::from_three_letter(&found_residue.name));
                 }
-                amino_acids.push(AminoAcid::from_three_letter(&found_residue.name));
-            }
 
-            LoadedChain { chain_id: found_chain.id.clone(), length: chain_length, backbone_coordinates: coordinates, amino_acids, backbone_dihedrals: dihedrals }
-        }).collect::<Vec<_>>();
+                (!amino_acids.is_empty()).then(|| LoadedChain {
+                    chain_id: found_chain.id.clone(),
+                    length: amino_acids.len(),
+                    backbone_coordinates: coordinates,
+                    amino_acids,
+                    backbone_dihedrals: dihedrals,
+                })
+            })
+            .collect::<Vec<_>>();
 
         Ok(LoadedStructure {
             domain: item.clone(),

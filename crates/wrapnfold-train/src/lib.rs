@@ -189,7 +189,12 @@ pub fn run_training(config: TrainConfig, device: Device) -> Result<()> {
     let tb = TensorboardLogger::new(&config.log_dir)?;
     let step_counter = tb.step_counter();
 
-    let model = WrapnfoldModel::new(&config.model_config, &device);
+    let model_device = if device.is_autodiff() {
+        device.clone()
+    } else {
+        device.clone().autodiff()
+    };
+    let model = WrapnfoldModel::new(&config.model_config, &model_device);
     let learner_model = WrapnfoldLearnerModel::new(
         model,
         config.loss_config.clone(),
