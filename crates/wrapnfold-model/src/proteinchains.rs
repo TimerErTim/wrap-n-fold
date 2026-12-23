@@ -599,7 +599,7 @@ impl ChainBackboneCoordinates {
         let x = self.coordinates;
         let sq_norm = x.clone().powf_scalar(2.0).sum_dim(2);
         let dot_product = x.clone().matmul(x.transpose());
-        let sq_dist = (sq_norm.clone() + sq_norm.transpose() - dot_product * 2.0).clamp_min(1e-12);
+        let sq_dist = (sq_norm.clone() + sq_norm.transpose() - dot_product * 2.0).clamp_min(1e-6);
         ChainBackboneDistances { distances: sq_dist }
     }
 

@@ -47,16 +47,16 @@ struct TrainArgs {
     #[arg(long, default_value_t = 1000)]
     epochs: usize,
 
-    #[arg(long, default_value_t = 3e-4)]
+    #[arg(long, default_value_t = 1e-4)]
     lr: f64,
 
-    #[arg(long, default_value_t = 1e-5)]
+    #[arg(long, default_value_t = 1e-6)]
     min_lr: f64,
 
-    #[arg(long, default_value_t = 200)]
+    #[arg(long, default_value_t = 500)]
     warmup_steps: usize,
 
-    #[arg(long, default_value_t = 1.0)]
+    #[arg(long, default_value_t = 0.5)]
     grad_clip_norm: f32,
 
     #[arg(long, default_value_t = 0.1)]
