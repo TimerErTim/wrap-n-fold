@@ -233,6 +233,8 @@ fn model_coarsity_schedule_step_cfg_and_run() {
         .with_num_heads(4)
         .with_num_layers(1)
         .with_d_ff(64)
+        .with_xlstm_d_ff(48)
+        .with_max_seq_len(64)
         .with_dropout(0.0);
     let model = WrapnfoldModel::new(&cfg, &dev);
 

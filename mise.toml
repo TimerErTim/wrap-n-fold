@@ -34,6 +34,11 @@ description = "Inspect CATH train/test splits and sample batches"
 dir = "{{ config_root }}"
 run = "cargo run --release -p wrapnfold-train --bin inspect_dataset"
 
+[tasks."inspect:model"]
+description = "Print WrapnfoldModel architecture summary and parameter count"
+dir = "{{ config_root }}"
+run = "cargo run --release -p wrapnfold-model --bin inspect_model --features flex"
+
 [tasks."train"]
 description = "Run CUDA training (forwards extra CLI args)"
 dir = "{{ config_root }}"

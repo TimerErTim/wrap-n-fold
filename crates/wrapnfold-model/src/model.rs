@@ -5,8 +5,15 @@ use burn::{
     module::{Module, Param, ParamId},
     nn::{
         Dropout, DropoutConfig, Gelu, LayerNorm, LayerNormConfig, Linear, LinearConfig,
+        PaddingConfig1d, PositionalEncoding, PositionalEncodingConfig, SwiGlu, SwiGluConfig,
+        conv::{Conv1d, Conv1dConfig},
+        transformer::{TransformerEncoder, TransformerEncoderConfig, TransformerEncoderInput},
     },
-    tensor::{Bool, Device, Int, TensorData, activation::softmax, s},
+    tensor::{
+        Bool, Device, Int, TensorData,
+        activation::{log_sigmoid, sigmoid, silu, softmax},
+        s,
+    },
 };
 use rand::{RngExt, SeedableRng, rngs::StdRng};
 
@@ -21,117 +28,169 @@ use crate::{
 const INPUT_DIM: usize = 4 + 4 + NUM_AMINO_ACIDS;
 const OUTPUT_DIM: usize = 2;
 
+/// Bidirectional parallel Matrix-memory xLSTM (`mLSTM`) block reusing `burn::nn` modules:
+/// depthwise `Conv1d` local motif mixing, stabilized exponential input/forget gating over
+/// multi-head matrix memory, output gating, and a `SwiGlu` feed-forward sub-layer.
 #[derive(Debug, Module)]
-struct MultiHeadSelfAttention {
+struct MLstmBlock {
+    norm1: LayerNorm,
+    local_conv: Conv1d,
     q_proj: Linear,
     k_proj: Linear,
     v_proj: Linear,
+    i_gate: Linear,
+    f_gate: Linear,
+    o_gate: Linear,
+    mem_norm: LayerNorm,
     out_proj: Linear,
+    norm2: LayerNorm,
+    swiglu: SwiGlu,
+    ff_down: Linear,
     dropout: Dropout,
     num_heads: usize,
     head_dim: usize,
 }
 
-impl MultiHeadSelfAttention {
-    fn new(d_model: usize, num_heads: usize, dropout: f64, device: &Device) -> Self {
+impl MLstmBlock {
+    fn new(
+        d_model: usize,
+        num_heads: usize,
+        xlstm_d_ff: usize,
+        conv_kernel: usize,
+        dropout: f64,
+        device: &Device,
+    ) -> Self {
         assert!(
             d_model.is_multiple_of(num_heads),
             "d_model ({d_model}) must be divisible by num_heads ({num_heads})"
         );
         Self {
+            norm1: LayerNormConfig::new(d_model).init(device),
+            local_conv: Conv1dConfig::new(d_model, d_model, conv_kernel)
+                .with_padding(PaddingConfig1d::Same)
+                .with_groups(d_model)
+                .init(device),
             q_proj: LinearConfig::new(d_model, d_model).init(device),
             k_proj: LinearConfig::new(d_model, d_model).init(device),
             v_proj: LinearConfig::new(d_model, d_model).init(device),
+            i_gate: LinearConfig::new(d_model, num_heads).init(device),
+            f_gate: LinearConfig::new(d_model, num_heads).init(device),
+            o_gate: LinearConfig::new(d_model, d_model).init(device),
+            mem_norm: LayerNormConfig::new(d_model).init(device),
             out_proj: LinearConfig::new(d_model, d_model).init(device),
+            norm2: LayerNormConfig::new(d_model).init(device),
+            swiglu: SwiGluConfig::new(d_model, xlstm_d_ff).init(device),
+            ff_down: LinearConfig::new(xlstm_d_ff, d_model).init(device),
             dropout: DropoutConfig::new(dropout).init(),
             num_heads,
             head_dim: d_model / num_heads,
         }
     }
 
-    fn forward(&self, x: Tensor<3>, key_padding_mask: Option<&Tensor<2, Bool>>) -> Tensor<3> {
+    fn forward(&self, x: Tensor<3>, valid_mask: Option<&Tensor<2, Bool>>) -> Tensor<3> {
         let [b, l, d] = x.dims();
         let scale = (self.head_dim as f64).sqrt();
 
+        let h = self.norm1.forward(x.clone());
+        let h_conv = silu(self.local_conv.forward(h.clone().swap_dims(1, 2))).swap_dims(1, 2);
+
         let q = self
             .q_proj
-            .forward(x.clone())
+            .forward(h_conv.clone())
             .reshape([b, l, self.num_heads, self.head_dim])
             .swap_dims(1, 2);
         let k = self
             .k_proj
-            .forward(x.clone())
+            .forward(h_conv.clone())
             .reshape([b, l, self.num_heads, self.head_dim])
             .swap_dims(1, 2);
         let v = self
             .v_proj
-            .forward(x)
+            .forward(h.clone())
             .reshape([b, l, self.num_heads, self.head_dim])
             .swap_dims(1, 2);
 
-        let mut scores = q.matmul(k.transpose()) / scale;
+        // Stabilized log-space input and bidirectional decay gates per head: [B, H, L]
+        let i_log = (self.i_gate.forward(h.clone()) / 4.0).tanh() * 4.0;
+        let i_log = i_log.swap_dims(1, 2);
+        let f_log = log_sigmoid(self.f_gate.forward(h.clone())).swap_dims(1, 2);
 
-        if let Some(valid_mask) = key_padding_mask {
-            let pad_mask = valid_mask
+        // Additive log-gate bias onto parallel matrix-memory logits (avoids exp overflow).
+        let mut logits = q.matmul(k.transpose()) / scale;
+        let i_bias = i_log.unsqueeze_dim::<4>(2); // [B, H, 1, L]
+        let f_bias = f_log.unsqueeze_dim::<4>(3); // [B, H, L, 1]
+        logits = logits + i_bias + f_bias;
+
+        if let Some(mask) = valid_mask {
+            let pad_mask = mask
                 .clone()
                 .bool_not()
-                .unsqueeze_dim::<3>(1)
-                .unsqueeze_dim::<4>(2)
-                .repeat_dim(1, self.num_heads)
-                .repeat_dim(2, l);
-            scores = scores.mask_fill(pad_mask, -1e9);
+                .reshape([b, 1, 1, l]);
+            logits = logits.mask_fill(pad_mask, -1e9);
         }
 
-        let attn = self.dropout.forward(softmax(scores, 3));
-        let out = attn
-            .matmul(v)
-            .swap_dims(1, 2)
-            .reshape([b, l, d]);
-        self.out_proj.forward(out)
-    }
-}
+        let weights = self.dropout.forward(softmax(logits, 3));
+        let mem = weights.matmul(v).swap_dims(1, 2).reshape([b, l, d]);
+        let gated = self.mem_norm.forward(mem) * sigmoid(self.o_gate.forward(h));
+        let x = x + self.dropout.forward(self.out_proj.forward(gated));
 
-#[derive(Debug, Module)]
-struct TransformerBlock {
-    norm1: LayerNorm,
-    attn: MultiHeadSelfAttention,
-    norm2: LayerNorm,
-    ff1: Linear,
-    ff2: Linear,
-    dropout: Dropout,
-    activation: Gelu,
-}
-
-impl TransformerBlock {
-    fn new(d_model: usize, num_heads: usize, d_ff: usize, dropout: f64, device: &Device) -> Self {
-        Self {
-            norm1: LayerNormConfig::new(d_model).init(device),
-            attn: MultiHeadSelfAttention::new(d_model, num_heads, dropout, device),
-            norm2: LayerNormConfig::new(d_model).init(device),
-            ff1: LinearConfig::new(d_model, d_ff).init(device),
-            ff2: LinearConfig::new(d_ff, d_model).init(device),
-            dropout: DropoutConfig::new(dropout).init(),
-            activation: Gelu::new(),
-        }
-    }
-
-    fn forward(&self, x: Tensor<3>, key_padding_mask: Option<&Tensor<2, Bool>>) -> Tensor<3> {
-        let h = self.attn.forward(self.norm1.forward(x.clone()), key_padding_mask);
-        let x = x + self.dropout.forward(h);
-        let ff = self
-            .ff2
-            .forward(self.dropout.forward(self.activation.forward(self.ff1.forward(self.norm2.forward(x.clone())))));
+        let ff = self.ff_down.forward(
+            self.dropout
+                .forward(self.swiglu.forward(self.norm2.forward(x.clone()))),
+        );
         x + self.dropout.forward(ff)
+    }
+}
+
+/// One interleaved hybrid stage combining local-memory `MLstmBlock` and global `TransformerEncoder`.
+#[derive(Debug, Module)]
+struct HybridStage {
+    xlstm: MLstmBlock,
+    transformer: TransformerEncoder,
+}
+
+impl HybridStage {
+    fn new(config: &WrapnfoldModelConfig, device: &Device) -> Self {
+        let xlstm = MLstmBlock::new(
+            config.d_model,
+            config.num_heads,
+            config.xlstm_d_ff,
+            config.xlstm_conv_kernel,
+            config.dropout,
+            device,
+        );
+        let transformer = TransformerEncoderConfig::new(
+            config.d_model,
+            config.d_ff,
+            config.num_heads,
+            1,
+        )
+        .with_dropout(config.dropout)
+        .with_norm_first(true)
+        .init(device);
+
+        Self { xlstm, transformer }
+    }
+
+    fn forward(&self, x: Tensor<3>, valid_mask: Option<&Tensor<2, Bool>>) -> Tensor<3> {
+        let h = self.xlstm.forward(x, valid_mask);
+        let mut input = TransformerEncoderInput::new(h);
+        if let Some(mask) = valid_mask {
+            // Burn's TransformerEncoder expects true = masked/padding position.
+            input = input.mask_pad(mask.clone().bool_not());
+        }
+        self.transformer.forward(input)
     }
 }
 
 #[derive(Debug, Module)]
 pub struct WrapnfoldModel {
     input_proj: Linear,
+    pos_enc: PositionalEncoding,
     time_proj1: Linear,
     time_proj2: Linear,
     scale_proj: Linear,
-    blocks: Vec<TransformerBlock>,
+    stages: Vec<HybridStage>,
     out_norm: LayerNorm,
     out_proj: Linear,
     activation: Gelu,
@@ -158,18 +217,19 @@ impl WrapnfoldModel {
 
     pub fn new(config: &WrapnfoldModelConfig, device: &Device) -> Self {
         let d = config.d_model;
-        let blocks = (0..config.num_layers)
-            .map(|_| {
-                TransformerBlock::new(d, config.num_heads, config.d_ff, config.dropout, device)
-            })
+        let stages = (0..config.num_layers)
+            .map(|_| HybridStage::new(config, device))
             .collect();
 
         Self {
             input_proj: LinearConfig::new(INPUT_DIM, d).init(device),
+            pos_enc: PositionalEncodingConfig::new(d)
+                .with_max_sequence_size(config.max_seq_len)
+                .init(device),
             time_proj1: LinearConfig::new(d, d).init(device),
             time_proj2: LinearConfig::new(d, d).init(device),
             scale_proj: LinearConfig::new(1, d).init(device),
-            blocks,
+            stages,
             out_norm: LayerNormConfig::new(d).init(device),
             out_proj: LinearConfig::new(d, OUTPUT_DIM).init(device),
             activation: Gelu::new(),
@@ -216,11 +276,7 @@ impl WrapnfoldModel {
             ],
             2,
         );
-        let mut h = self.input_proj.forward(x_in);
-
-        // Positional encoding along sequence dimension
-        let pos = sinusoidal_encoding(l, self.d_model, &self.device()).unsqueeze_dim::<3>(0);
-        h = h + pos;
+        let mut h = self.pos_enc.forward(self.input_proj.forward(x_in));
 
         // Timestep conditioning [B, 1, D]
         let t_emb = self.time_embedding(t, b).unsqueeze_dim::<3>(1);
@@ -231,8 +287,8 @@ impl WrapnfoldModel {
         let k_emb = self.scale_proj.forward(k_feat).unsqueeze_dim::<3>(1);
         h = h + k_emb;
 
-        for block in &self.blocks {
-            h = block.forward(h, length_mask);
+        for stage in &self.stages {
+            h = stage.forward(h, length_mask);
         }
 
         let out = self.out_proj.forward(self.out_norm.forward(h));
@@ -382,19 +438,4 @@ impl WrapnfoldModel {
         let h = self.activation.forward(self.time_proj1.forward(emb));
         self.time_proj2.forward(h)
     }
-}
-
-fn sinusoidal_encoding(seq_len: usize, d_model: usize, device: &Device) -> Tensor<2> {
-    let mut data = vec![0.0f32; seq_len * d_model];
-    for pos in 0..seq_len {
-        for i in 0..(d_model / 2) {
-            let div = (10_000.0_f32).powf((2 * i) as f32 / d_model as f32);
-            let angle = pos as f32 / div;
-            data[pos * d_model + 2 * i] = angle.sin();
-            if 2 * i + 1 < d_model {
-                data[pos * d_model + 2 * i + 1] = angle.cos();
-            }
-        }
-    }
-    Tensor::<1>::from_data(data.as_slice(), device).reshape([seq_len, d_model])
 }

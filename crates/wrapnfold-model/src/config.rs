@@ -1,21 +1,32 @@
 use burn::config::Config;
 
-/// Configuration for the sequence-guided flow-matching backbone Transformer (`WrapnfoldModel`).
+/// Configuration for the hybrid xLSTM + Transformer flow-matching backbone model (`WrapnfoldModel`).
+///
+/// Defaults define the hardcoded ~250M-parameter production architecture.
 #[derive(Config, Debug)]
 pub struct WrapnfoldModelConfig {
-    /// Hidden embedding width shared by attention and feed-forward layers.
-    #[config(default = 128)]
+    /// Hidden embedding width shared by attention, xLSTM, and feed-forward layers.
+    #[config(default = 1024)]
     pub d_model: usize,
-    /// Number of parallel attention heads (must divide `d_model`).
-    #[config(default = 4)]
+    /// Number of parallel attention / mLSTM heads (must divide `d_model`).
+    #[config(default = 16)]
     pub num_heads: usize,
-    /// Number of stacked Pre-LN Transformer blocks.
-    #[config(default = 4)]
+    /// Number of interleaved `(MLstmBlock, TransformerEncoder)` stages.
+    #[config(default = 9)]
     pub num_layers: usize,
-    /// Inner hidden width of each block's feed-forward network.
-    #[config(default = 256)]
+    /// Inner hidden width of each Transformer block's feed-forward network.
+    #[config(default = 4096)]
     pub d_ff: usize,
-    /// Dropout probability applied inside attention and feed-forward blocks.
+    /// Inner hidden width of each xLSTM block's SwiGLU feed-forward network.
+    #[config(default = 3072)]
+    pub xlstm_d_ff: usize,
+    /// Kernel size for the depthwise local motif convolution inside each xLSTM block.
+    #[config(default = 5)]
+    pub xlstm_conv_kernel: usize,
+    /// Maximum sequence length supported by Burn's sinusoidal `PositionalEncoding`.
+    #[config(default = 2048)]
+    pub max_seq_len: usize,
+    /// Dropout probability applied inside attention, xLSTM, and feed-forward blocks.
     #[config(default = 0.1)]
     pub dropout: f64,
 }
@@ -24,6 +35,11 @@ impl Default for WrapnfoldModelConfig {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Hardcoded default ~250M-parameter configuration for `WrapnfoldModel`.
+pub fn default_model_config() -> WrapnfoldModelConfig {
+    WrapnfoldModelConfig::default()
 }
 
 /// Configuration for the composite backbone flow-matching loss.

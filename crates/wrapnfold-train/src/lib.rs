@@ -41,6 +41,7 @@ use wrapnfold_model::{
     items::{InferenceBatch, TrainBatch},
     loss::{compute_basic_loss, compute_step_loss},
     metrics::{RamaStats, StructureMetrics, evaluate_structure},
+    create_model,
     model::WrapnfoldModel,
     proteinchains::{ChainBackboneCoordinates, DihedralAngleChain},
 };
@@ -230,7 +231,7 @@ pub fn run_training(config: TrainConfig, device: Device) -> Result<()> {
     } else {
         device.clone().autodiff()
     };
-    let model = WrapnfoldModel::new(&config.model_config, &model_device);
+    let model = create_model(&model_device);
     let learner_model = WrapnfoldLearnerModel::new(
         model,
         config.loss_config.clone(),

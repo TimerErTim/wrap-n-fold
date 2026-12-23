@@ -3,6 +3,15 @@ name = "wrapnfold-model"
 version.workspace = true
 edition.workspace = true
 
+[features]
+default = []
+flex = ["burn/flex"]
+
+[[bin]]
+name = "inspect_model"
+path = "src/bin/inspect_model.rs"
+required-features = ["flex"]
+
 [dependencies]
 burn = { workspace = true }
 rand = { workspace = true }
