@@ -2,23 +2,23 @@ use burn::config::Config;
 
 /// Configuration for the hybrid xLSTM + Transformer flow-matching backbone model (`WrapnfoldModel`).
 ///
-/// Defaults define the hardcoded ~250M-parameter production architecture.
+/// Defaults define the hardcoded ~41M-parameter production architecture.
 #[derive(Config, Debug)]
 pub struct WrapnfoldModelConfig {
     /// Hidden embedding width shared by attention, xLSTM, and feed-forward layers.
-    #[config(default = 1024)]
+    #[config(default = 512)]
     pub d_model: usize,
     /// Number of parallel attention / mLSTM heads (must divide `d_model`).
-    #[config(default = 16)]
+    #[config(default = 8)]
     pub num_heads: usize,
     /// Number of interleaved `(MLstmBlock, TransformerEncoder)` stages.
-    #[config(default = 9)]
+    #[config(default = 6)]
     pub num_layers: usize,
     /// Inner hidden width of each Transformer block's feed-forward network.
-    #[config(default = 4096)]
+    #[config(default = 2048)]
     pub d_ff: usize,
     /// Inner hidden width of each xLSTM block's SwiGLU feed-forward network.
-    #[config(default = 3072)]
+    #[config(default = 1536)]
     pub xlstm_d_ff: usize,
     /// Kernel size for the depthwise local motif convolution inside each xLSTM block.
     #[config(default = 5)]
@@ -37,7 +37,7 @@ impl Default for WrapnfoldModelConfig {
     }
 }
 
-/// Hardcoded default ~250M-parameter configuration for `WrapnfoldModel`.
+/// Hardcoded default ~41M-parameter configuration for `WrapnfoldModel`.
 pub fn default_model_config() -> WrapnfoldModelConfig {
     WrapnfoldModelConfig::default()
 }
