@@ -95,7 +95,7 @@ impl Default for TrainConfig {
             grad_clip_norm: 0.5,
             cfg_dropout_prob: 0.1,
             prev_jitter_std: 0.1,
-            inference_steps: 4,
+            inference_steps: 32,
             resume: None,
             model_config: WrapnfoldModelConfig::default(),
             loss_config: LossConfig::default(),
