@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     config::LossConfig,
+    domain::angular_difference,
     proteinchains::{
         ChainBackboneCoordinates, ChainBackboneDistances, DihedralAngleChain,
         atom_pair_mask_from_residue_mask,
@@ -61,7 +62,7 @@ pub fn compute_step_loss(
     }
 }
 
-/// Masked per-sample mean squared error between predicted and target angular velocities.
+/// Masked per-sample wrapped torus MSE between predicted and target angular velocities.
 pub fn compute_velocity_mse_loss(
     pred_velocity: &Tensor<3>,
     target_velocity: &Tensor<3>,
@@ -69,7 +70,7 @@ pub fn compute_velocity_mse_loss(
 ) -> Tensor<1> {
     let mask_f = length_mask.clone().float();
     let count = mask_f.clone().sum_dim(1).squeeze_dim::<1>(1).clamp_min(1.0);
-    let sq_err = (pred_velocity.clone() - target_velocity.clone())
+    let sq_err = angular_difference(pred_velocity.clone(), target_velocity.clone())
         .powf_scalar(2.0)
         .sum_dim(2)
         .squeeze_dim::<2>(2);

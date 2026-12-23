@@ -7,7 +7,7 @@ use wrapnfold_model::{
         AminoAcid, L_C_N, L_CA_C, L_N_CA, NUM_AMINO_ACIDS, angular_difference,
         implied_clean_angles, interpolate_torus, target_velocity, wrap_torus,
     },
-    loss::{compute_basic_loss, compute_step_loss},
+    loss::{compute_basic_loss, compute_step_loss, compute_velocity_mse_loss},
     metrics::{
         RamachandranClass, angular_mae_rmse_deg, clash_rate, classify_ramachandran,
         evaluate_structure, kabsch_rmsd, lddt_score, ramachandran_stats, tm_score,
@@ -368,4 +368,19 @@ fn dihedral_chain_to_pdb_strings_respects_lengths_and_residue_names() {
 
     let pdbs_default = chain.to_pdb_strings(None, 'B');
     assert!(pdbs_default[0].lines().next().unwrap().contains(" ALA B   1"));
+}
+
+#[test]
+fn velocity_mse_wraps_across_torus_seam() {
+    let dev = cpu();
+    let pred = Tensor::<1>::from_floats([PI - 0.05, -PI + 0.05], &dev).reshape([1, 1, 2]);
+    let target = Tensor::<1>::from_floats([-PI + 0.05, PI - 0.05], &dev).reshape([1, 1, 2]);
+    let mask = lengths_to_mask(&[1], 1, &dev);
+
+    let mse: Vec<f32> = compute_velocity_mse_loss(&pred, &target, &mask)
+        .to_data()
+        .try_to_vec()
+        .unwrap();
+    // Each component is 0.10 rad apart on the torus -> sum of squares = 0.02 (not ~76.4).
+    assert!(approx_eq(mse[0], 0.02, 1e-4), "expected wrapped MSE ~0.02, got {}", mse[0]);
 }

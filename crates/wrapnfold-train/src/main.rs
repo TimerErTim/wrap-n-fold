@@ -65,7 +65,7 @@ struct TrainArgs {
     #[arg(long, default_value_t = 0.1)]
     prev_jitter_std: f32,
 
-    #[arg(long, default_value_t = 4)]
+    #[arg(long, default_value_t = 32)]
     inference_steps: usize,
 
     #[arg(long)]

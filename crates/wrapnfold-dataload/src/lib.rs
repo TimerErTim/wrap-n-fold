@@ -8,7 +8,7 @@ use burn::{
             transform::{ComposedDataset, PartialDataset, SelectionDataset, ShuffledDataset},
         },
     },
-    tensor::{Bool, Int, TensorData, s},
+    tensor::{Bool, Int, TensorData},
 };
 use rand::{RngExt, SeedableRng, rngs::StdRng};
 use rustc_hash::FxHashMap;
@@ -380,7 +380,6 @@ impl Batcher<LoadedStructure, TrainBatch> for TrainBatcher {
             x1: DihedralAngleChain,
             prev: DihedralAngleChain,
             aa: AminoAcidDistribution,
-            raw_coords: Option<Vec<(f32, f32, f32)>>,
             eff_len: usize,
             t: f32,
             k: usize,
@@ -457,13 +456,10 @@ impl Batcher<LoadedStructure, TrainBatch> for TrainBatcher {
                 .map(|_| (rng.random_range(-PI..PI), rng.random_range(-PI..PI)))
                 .collect();
 
-            let raw_coords = (k == 1).then(|| chain.backbone_coordinates[start * 3..end * 3].to_vec());
-
             prepared.push(PreparedSample {
                 x1,
                 prev,
                 aa,
-                raw_coords,
                 eff_len,
                 t,
                 k,
@@ -577,28 +573,10 @@ impl Batcher<LoadedStructure, TrainBatch> for TrainBatcher {
 
         let length_mask = lengths_to_mask(eff_lengths.as_slice(), chain_length, device);
 
-        // Real PDB distances for fine (k=1) samples; reconstructed distances for coarse samples.
-        let dist_slices: Vec<Tensor<3>> = prepared
-            .iter()
-            .enumerate()
-            .map(|(i, s)| {
-                let coords = if let Some(ref xyz) = s.raw_coords {
-                    ChainBackboneCoordinates::from_xyz_vec(vec![xyz.clone()], chain_length, device)
-                } else {
-                    let single_angles = x1_angles.angles.clone().slice(s![i..i + 1, .., ..]);
-                    let single_chain = DihedralAngleChain {
-                        angles: single_angles,
-                        goarsity: Tensor::ones([1], device),
-                        lengths: Tensor::full([1], s.eff_len as i64, device),
-                    };
-                    ChainBackboneCoordinates::from_torsion_angled_chain(single_chain)
-                };
-                coords.pairwise_distances().distances
-            })
-            .collect();
-        let x_selfdistances = ChainBackboneDistances {
-            distances: Tensor::cat(dist_slices, 0),
-        };
+        // Use idealized NeRF distances for all scales so training distogram loss has zero floor.
+        let x_selfdistances =
+            ChainBackboneCoordinates::from_torsion_angled_chain(x1_angles.clone())
+                .pairwise_distances();
 
         TrainBatch {
             aa_distr,
