@@ -186,6 +186,7 @@ impl HybridStage {
 #[derive(Debug, Module)]
 pub struct WrapnfoldModel {
     input_proj: Linear,
+    aa_down_k16: Conv1d,
     pos_enc: PositionalEncoding,
     time_proj1: Linear,
     time_proj2: Linear,
@@ -223,6 +224,10 @@ impl WrapnfoldModel {
 
         Self {
             input_proj: LinearConfig::new(INPUT_DIM, d).init(device),
+            aa_down_k16: Conv1dConfig::new(NUM_AMINO_ACIDS, NUM_AMINO_ACIDS, 16)
+                .with_stride(16)
+                .with_padding(PaddingConfig1d::Valid)
+                .init(device),
             pos_enc: PositionalEncodingConfig::new(d)
                 .with_max_sequence_size(config.max_seq_len)
                 .init(device),
@@ -352,6 +357,31 @@ impl WrapnfoldModel {
         DihedralAngleChain::new(blended, mask_ref, k)
     }
 
+    /// Downsamples a full-resolution amino acid distribution by 16x using a learned strided
+    /// `Conv1d` that preserves residue order inside each 16-residue window.
+    pub fn downsample_aa_k16(&self, raw_aa: &AminoAcidDistribution) -> AminoAcidDistribution {
+        let [b, l, c] = raw_aa.probabilities.dims();
+        let dev = self.device();
+        let chunks = l.div_ceil(16);
+        let padded_len = chunks * 16;
+        let probs = if padded_len > l {
+            let pad = Tensor::zeros([b, padded_len - l, c], &dev);
+            Tensor::cat(vec![raw_aa.probabilities.clone(), pad], 1)
+        } else {
+            raw_aa.probabilities.clone()
+        };
+        let down = self
+            .aa_down_k16
+            .forward(probs.swap_dims(1, 2))
+            .swap_dims(1, 2);
+        let lengths = raw_aa.lengths.clone().add_scalar(15).div_scalar(16);
+        AminoAcidDistribution {
+            probabilities: down,
+            goarsity: raw_aa.goarsity.clone().mul_scalar(16),
+            lengths,
+        }
+    }
+
     /// Runs coarse-to-fine flow-matching generation across scales `[16, 4, 1]` using `seed`
     /// for all initial noise sampling.
     pub fn run(
@@ -373,7 +403,11 @@ impl WrapnfoldModel {
 
         for (stage, &scale) in schedule.iter().enumerate() {
             let stage_len = full_len.div_ceil(scale);
-            let down_aa = amino_acid_distribution.downsample(scale);
+            let down_aa = if scale == 16 {
+                self.downsample_aa_k16(amino_acid_distribution)
+            } else {
+                amino_acid_distribution.downsample(scale)
+            };
             let stage_mask = lengths_tensor_to_mask(&down_aa.lengths, stage_len, &dev);
             let prev_aligned = previous.slice_length(stage_len);
             let previous_sincos = prev_aligned.sincos();

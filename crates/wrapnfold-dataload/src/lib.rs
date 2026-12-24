@@ -211,10 +211,17 @@ pub fn load_train_test_split<P: AsRef<Path>>(
         .map(|cluster| ShuffledDataset::new(cluster, &mut *rng));
     let split_clusters = shuffled_clusters.map(|cluster| {
         let cluster = Arc::new(cluster);
-        let mid_index = (cluster.len() as f64 * ratio) as usize;
+        let len = cluster.len();
+        let mid_index = if len <= 1 {
+            len
+        } else {
+            ((len as f64) * ratio)
+                .round()
+                .clamp(1.0, (len - 1) as f64) as usize
+        };
         (
             PartialDataset::new(Arc::clone(&cluster), 0, mid_index),
-            PartialDataset::new(Arc::clone(&cluster), mid_index, cluster.len()),
+            PartialDataset::new(Arc::clone(&cluster), mid_index, len),
         )
     });
     let (train_datasets, test_datasets): (Vec<_>, Vec<_>) = split_clusters.unzip();
@@ -351,6 +358,8 @@ pub struct TrainBatcher {
     chain_length: usize,
     cfg_dropout_prob: f64,
     prev_jitter_std: f32,
+    prev_dropout_prob: f64,
+    scale_weights: [f32; 3],
 }
 
 impl TrainBatcher {
@@ -359,12 +368,16 @@ impl TrainBatcher {
         chain_length: usize,
         cfg_dropout_prob: f64,
         prev_jitter_std: f32,
+        prev_dropout_prob: f64,
+        scale_weights: [f32; 3],
     ) -> Self {
         Self {
             rng: Arc::new(Mutex::new(StdRng::seed_from_u64(seed))),
             chain_length,
             cfg_dropout_prob,
             prev_jitter_std,
+            prev_dropout_prob,
+            scale_weights,
         }
     }
 }
@@ -380,12 +393,15 @@ impl Batcher<LoadedStructure, TrainBatch> for TrainBatcher {
             x1: DihedralAngleChain,
             prev: DihedralAngleChain,
             aa: AminoAcidDistribution,
+            raw_aa: AminoAcidDistribution,
+            raw_len: usize,
             eff_len: usize,
             t: f32,
             k: usize,
             x0: Vec<(f32, f32)>,
         }
 
+        let total_weight: f32 = self.scale_weights.iter().sum::<f32>().max(1e-6);
         let mut prepared = Vec::with_capacity(items.len());
         for item in &items {
             let Some(chain) = item.chains.first() else {
@@ -399,11 +415,21 @@ impl Batcher<LoadedStructure, TrainBatch> for TrainBatcher {
             let end = (start + self.chain_length).min(chain.length);
             let actual_len = end - start;
 
-            let k_idx = rng.random_range(0..goarsity_levels.len());
+            let mut draw = rng.random::<f32>() * total_weight;
+            let mut k_idx = goarsity_levels.len() - 1;
+            for (idx, &w) in self.scale_weights.iter().enumerate() {
+                if draw <= w {
+                    k_idx = idx;
+                    break;
+                }
+                draw -= w;
+            }
             let k = goarsity_levels[k_idx];
             let t = rng.random::<f32>();
             let drop_cfg =
                 self.cfg_dropout_prob > 0.0 && rng.random::<f64>() < self.cfg_dropout_prob;
+            let drop_prev =
+                self.prev_dropout_prob > 0.0 && rng.random::<f64>() < self.prev_dropout_prob;
 
             let raw_x1 = DihedralAngleChain::from_dihedrals_vec(
                 vec![chain.backbone_dihedrals[start..end].to_vec()],
@@ -413,7 +439,7 @@ impl Batcher<LoadedStructure, TrainBatch> for TrainBatcher {
             let x1 = raw_x1.downsample(k);
             let eff_len = x1.angles.dims()[1];
 
-            let prev = if k >= coarsest {
+            let prev = if k >= coarsest || drop_prev {
                 DihedralAngleChain::zeroes(1, eff_len, device)
             } else {
                 let prev_scale = goarsity_levels[k_idx - 1];
@@ -450,7 +476,8 @@ impl Batcher<LoadedStructure, TrainBatch> for TrainBatcher {
             );
             let drop_mask =
                 Tensor::<1, Bool>::from_data(TensorData::new(vec![drop_cfg], [1]), device);
-            let aa = raw_aa.downsample(k).apply_cfg_dropout(&drop_mask);
+            let raw_aa = raw_aa.apply_cfg_dropout(&drop_mask);
+            let aa = raw_aa.downsample(k);
 
             let x0 = (0..eff_len)
                 .map(|_| (rng.random_range(-PI..PI), rng.random_range(-PI..PI)))
@@ -460,6 +487,8 @@ impl Batcher<LoadedStructure, TrainBatch> for TrainBatcher {
                 x1,
                 prev,
                 aa,
+                raw_aa,
+                raw_len: actual_len,
                 eff_len,
                 t,
                 k,
@@ -478,6 +507,11 @@ impl Batcher<LoadedStructure, TrainBatch> for TrainBatcher {
             let zero_l = Tensor::<1, Int>::zeros([1], device);
             return TrainBatch {
                 aa_distr: AminoAcidDistribution {
+                    probabilities: zeros_aa.clone(),
+                    goarsity: one_i.clone(),
+                    lengths: zero_l.clone(),
+                },
+                raw_aa_distr: AminoAcidDistribution {
                     probabilities: zeros_aa,
                     goarsity: one_i.clone(),
                     lengths: zero_l,
@@ -540,6 +574,21 @@ impl Batcher<LoadedStructure, TrainBatch> for TrainBatcher {
                 }
             })
             .collect();
+        let raw_aa_padded: Vec<Tensor<3>> = prepared
+            .iter()
+            .map(|s| {
+                let l = s.raw_len;
+                if l < chain_length {
+                    let pad = Tensor::zeros([1, chain_length - l, s.raw_aa.probabilities.dims()[2]], device);
+                    Tensor::cat(vec![s.raw_aa.probabilities.clone(), pad], 1)
+                } else {
+                    s.raw_aa.probabilities.clone()
+                }
+            })
+            .collect();
+        let raw_lens_i64: Vec<i64> = prepared.iter().map(|s| s.raw_len as i64).collect();
+        let raw_lens_tensor =
+            Tensor::<1, Int>::from_data(TensorData::new(raw_lens_i64, [batch_size]), device);
 
         let x0_batch = DihedralAngleChain::from_dihedrals_vec(
             prepared.iter().map(|s| s.x0.clone()).collect(),
@@ -561,6 +610,11 @@ impl Batcher<LoadedStructure, TrainBatch> for TrainBatcher {
             goarsity: k_int.clone(),
             lengths: lens_tensor.clone(),
         };
+        let raw_aa_distr = AminoAcidDistribution {
+            probabilities: Tensor::cat(raw_aa_padded, 0),
+            goarsity: Tensor::ones([batch_size], device),
+            lengths: raw_lens_tensor,
+        };
 
         let t_tensor = Tensor::<1>::from_data(TensorData::from(t_vals.as_slice()), device);
         let t_bcast = t_tensor.clone().unsqueeze_dim::<2>(1).unsqueeze_dim::<3>(2);
@@ -580,6 +634,7 @@ impl Batcher<LoadedStructure, TrainBatch> for TrainBatcher {
 
         TrainBatch {
             aa_distr,
+            raw_aa_distr,
             x_t: xt_angles.sincos(),
             x_k_pred: prev_angles.sincos(),
             t: t_tensor,
@@ -665,6 +720,7 @@ impl Batcher<LoadedStructure, InferenceBatch> for InferenceBatcher {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn train_batch_loader(
     dataset: impl Dataset<LoadedStructure> + 'static,
     seed: u64,
@@ -672,6 +728,8 @@ pub fn train_batch_loader(
     chain_length: usize,
     cfg_dropout_prob: f64,
     prev_jitter_std: f32,
+    prev_dropout_prob: f64,
+    scale_weights: [f32; 3],
     device: burn::prelude::Device,
 ) -> Arc<dyn DataLoader<TrainBatch>> {
     DataLoaderBuilder::new(TrainBatcher::new(
@@ -679,6 +737,8 @@ pub fn train_batch_loader(
         chain_length,
         cfg_dropout_prob,
         prev_jitter_std,
+        prev_dropout_prob,
+        scale_weights,
     ))
         .num_workers(8)
         .shuffle(seed)

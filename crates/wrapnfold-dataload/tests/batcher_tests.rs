@@ -44,7 +44,7 @@ fn make_structure(len: usize) -> LoadedStructure {
 fn train_batcher_pads_to_exact_chain_length_with_per_sample_coarsity() {
     let dev = Device::flex();
     let chain_length = 20;
-    let batcher = TrainBatcher::new(7, chain_length, 0.0, 0.1);
+    let batcher = TrainBatcher::new(7, chain_length, 0.0, 0.6, 0.0, [0.5, 0.25, 0.25]);
     let items = vec![make_structure(10), make_structure(45)];
     let batch = batcher.batch(items, &dev);
 
@@ -68,7 +68,7 @@ fn train_batcher_pads_to_exact_chain_length_with_per_sample_coarsity() {
 #[test]
 fn train_batcher_applies_cfg_dropout_deterministically() {
     let dev = Device::flex();
-    let batcher = TrainBatcher::new(42, 32, 1.0, 0.0);
+    let batcher = TrainBatcher::new(42, 32, 1.0, 0.0, 0.5, [0.5, 0.25, 0.25]);
     let batch = batcher.batch(vec![make_structure(16)], &dev);
     let probs: Vec<f32> = batch.aa_distr.probabilities.to_data().try_to_vec().unwrap();
     assert!(probs.iter().all(|&p| p == 0.0));
