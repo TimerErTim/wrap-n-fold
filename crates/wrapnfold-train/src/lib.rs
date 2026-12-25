@@ -152,6 +152,14 @@ impl TrainStep for WrapnfoldLearnerModel {
         if self.in_valid.swap(false, Ordering::Relaxed) {
             batch.target_angles.angles.device().memory_cleanup();
         }
+        // On --resume, Burn loads the checkpoint after WrapnfoldLearnerModel::new, so sync
+        // the logger step counter once on the first train micro-batch to avoid logging at step 0.
+        if self.step_counter.load(Ordering::Relaxed) == 0 {
+            let loaded_step = self.model.train_step();
+            if loaded_step > 0 {
+                self.step_counter.store(loaded_step, Ordering::Relaxed);
+            }
+        }
         let xt_angles = batch.x_t.to_angle_chain();
         // Use learned Conv1d downsampling for k=16 samples while keeping mean-pooled AA for k=4,1.
         let k16_down = self.model.downsample_aa_k16(&batch.raw_aa_distr);
