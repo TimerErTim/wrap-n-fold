@@ -4,7 +4,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 
@@ -120,6 +120,8 @@ pub struct WrapnfoldLearnerModel {
     valid_seed: u64,
     #[module(skip)]
     step_counter: Arc<AtomicUsize>,
+    #[module(skip)]
+    in_valid: Arc<AtomicBool>,
 }
 
 impl WrapnfoldLearnerModel {
@@ -137,6 +139,7 @@ impl WrapnfoldLearnerModel {
             inference_steps,
             valid_seed,
             step_counter,
+            in_valid: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -146,6 +149,9 @@ impl TrainStep for WrapnfoldLearnerModel {
     type Output = TrainStepOutput;
 
     fn step(&self, batch: Self::Input) -> TrainOutput<Self::Output> {
+        if self.in_valid.swap(false, Ordering::Relaxed) {
+            batch.target_angles.angles.device().memory_cleanup();
+        }
         let xt_angles = batch.x_t.to_angle_chain();
         // Use learned Conv1d downsampling for k=16 samples while keeping mean-pooled AA for k=4,1.
         let k16_down = self.model.downsample_aa_k16(&batch.raw_aa_distr);
@@ -224,6 +230,9 @@ impl InferenceStep for WrapnfoldLearnerModel {
     type Output = InferenceStepOutput;
 
     fn step(&self, batch: Self::Input) -> Self::Output {
+        if !self.in_valid.swap(true, Ordering::Relaxed) {
+            batch.target_angles.angles.device().memory_cleanup();
+        }
         let pred = self
             .model
             .run(

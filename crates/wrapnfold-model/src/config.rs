@@ -61,7 +61,7 @@ pub struct LossConfig {
     #[config(default = 1.0)]
     pub distogram_huber_delta: f32,
     /// Upper clamp (in Å) applied symmetrically to predicted and target distances before differencing.
-    #[config(default = 20.0)]
+    #[config(default = 100.0)]
     pub distogram_distance_clamp: f32,
     /// Weight for the non-bonded steric clash penalty (`|i - j| > 3`).
     #[config(default = 1.0)]
