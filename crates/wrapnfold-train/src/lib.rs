@@ -10,7 +10,7 @@ use std::{
 
 use anyhow::Result;
 use burn::{
-    data::dataset::Dataset,
+    data::dataset::{Dataset, transform::PartialDataset},
     module::Module,
     optim::{
         AdamWConfig, GradientsParams, ModuleOptimizer,
@@ -76,6 +76,7 @@ pub struct TrainConfig {
     pub prev_dropout_prob: f64,
     pub scale_weights: [f32; 3],
     pub inference_steps: usize,
+    pub max_valid_items: usize,
     pub resume: Option<usize>,
     pub model_config: WrapnfoldModelConfig,
     pub loss_config: LossConfig,
@@ -101,6 +102,7 @@ impl Default for TrainConfig {
             prev_dropout_prob: 0.5,
             scale_weights: [0.5, 0.25, 0.25],
             inference_steps: 32,
+            max_valid_items: 512,
             resume: None,
             model_config: WrapnfoldModelConfig::default(),
             loss_config: LossConfig::default(),
@@ -307,6 +309,8 @@ pub fn run_training(config: TrainConfig, device: Device) -> Result<()> {
         config.scale_weights,
         device.clone(),
     );
+    let valid_len = valid.len().min(config.max_valid_items);
+    let valid = PartialDataset::new(Arc::new(valid), 0, valid_len);
     let valid_loader =
         inference_batch_loader(valid, config.batch_size, config.chain_length, device);
 

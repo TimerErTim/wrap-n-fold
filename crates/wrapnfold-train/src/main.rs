@@ -71,6 +71,9 @@ struct TrainArgs {
     #[arg(long, default_value_t = 32)]
     inference_steps: usize,
 
+    #[arg(long, default_value_t = 512)]
+    max_valid_items: usize,
+
     #[arg(long)]
     resume: Option<usize>,
 }
@@ -97,6 +100,7 @@ fn main() -> Result<()> {
                 prev_dropout_prob: args.prev_dropout_prob,
                 scale_weights: [0.5, 0.25, 0.25],
                 inference_steps: args.inference_steps,
+                max_valid_items: args.max_valid_items,
                 resume: args.resume,
                 model_config: WrapnfoldModelConfig::default(),
                 loss_config: LossConfig::default(),
