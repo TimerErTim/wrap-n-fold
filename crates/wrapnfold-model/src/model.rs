@@ -25,8 +25,92 @@ use crate::{
     },
 };
 
-const INPUT_DIM: usize = 4 + NUM_AMINO_ACIDS;
+const AA_STEM_DIM: usize = 128;
+const INPUT_DIM: usize = 4 + AA_STEM_DIM;
 const OUTPUT_DIM: usize = 2;
+
+/// Multi-scale residual 1D-CNN stem for local protein sequence motif extraction at full resolution.
+///
+/// Combines parallel `k = 3, 7, 15` convolutions (turns, helix turns, longer motifs) followed by
+/// two dilated depthwise-separable residual blocks (`dilation = 1, 2`).
+#[derive(Debug, Module)]
+struct AaMotifEncoder {
+    in_proj: Linear,
+    branch_k3: Conv1d,
+    branch_k7: Conv1d,
+    branch_k15: Conv1d,
+    fuse: Linear,
+    fuse_norm: LayerNorm,
+    res_dw1: Conv1d,
+    res_pw1: Linear,
+    res_norm1: LayerNorm,
+    res_dw2: Conv1d,
+    res_pw2: Linear,
+    res_norm2: LayerNorm,
+    dropout: Dropout,
+}
+
+impl AaMotifEncoder {
+    fn new(in_dim: usize, hidden_dim: usize, dropout: f64, device: &Device) -> Self {
+        let branch_dim = hidden_dim / 2;
+        Self {
+            in_proj: LinearConfig::new(in_dim, hidden_dim).init(device),
+            branch_k3: Conv1dConfig::new(hidden_dim, branch_dim, 3)
+                .with_padding(PaddingConfig1d::Same)
+                .init(device),
+            branch_k7: Conv1dConfig::new(hidden_dim, branch_dim, 7)
+                .with_padding(PaddingConfig1d::Same)
+                .init(device),
+            branch_k15: Conv1dConfig::new(hidden_dim, branch_dim, 15)
+                .with_padding(PaddingConfig1d::Same)
+                .init(device),
+            fuse: LinearConfig::new(branch_dim * 3, hidden_dim).init(device),
+            fuse_norm: LayerNormConfig::new(hidden_dim).init(device),
+            res_dw1: Conv1dConfig::new(hidden_dim, hidden_dim, 5)
+                .with_padding(PaddingConfig1d::Same)
+                .with_groups(hidden_dim)
+                .with_dilation(1)
+                .init(device),
+            res_pw1: LinearConfig::new(hidden_dim, hidden_dim).init(device),
+            res_norm1: LayerNormConfig::new(hidden_dim).init(device),
+            res_dw2: Conv1dConfig::new(hidden_dim, hidden_dim, 5)
+                .with_padding(PaddingConfig1d::Explicit(4, 4))
+                .with_groups(hidden_dim)
+                .with_dilation(2)
+                .init(device),
+            res_pw2: LinearConfig::new(hidden_dim, hidden_dim).init(device),
+            res_norm2: LayerNormConfig::new(hidden_dim).init(device),
+            dropout: DropoutConfig::new(dropout).init(),
+        }
+    }
+
+    fn forward(&self, probs: Tensor<3>) -> Tensor<3> {
+        let x0 = silu(self.in_proj.forward(probs));
+        let xc = x0.clone().swap_dims(1, 2);
+
+        let b3 = silu(self.branch_k3.forward(xc.clone())).swap_dims(1, 2);
+        let b7 = silu(self.branch_k7.forward(xc.clone())).swap_dims(1, 2);
+        let b15 = silu(self.branch_k15.forward(xc)).swap_dims(1, 2);
+        let fused = self
+            .fuse_norm
+            .forward(self.fuse.forward(Tensor::cat(vec![b3, b7, b15], 2)));
+        let h = x0 + self.dropout.forward(silu(fused));
+
+        let r1 = silu(
+            self.res_dw1
+                .forward(self.res_norm1.forward(h.clone()).swap_dims(1, 2)),
+        )
+        .swap_dims(1, 2);
+        let h = h + self.dropout.forward(self.res_pw1.forward(r1));
+
+        let r2 = silu(
+            self.res_dw2
+                .forward(self.res_norm2.forward(h.clone()).swap_dims(1, 2)),
+        )
+        .swap_dims(1, 2);
+        h + self.dropout.forward(self.res_pw2.forward(r2))
+    }
+}
 
 /// Bidirectional parallel Matrix-memory xLSTM (`mLSTM`) block reusing `burn::nn` modules:
 /// depthwise `Conv1d` local motif mixing, stabilized exponential input/forget gating over
@@ -186,7 +270,7 @@ impl HybridStage {
 #[derive(Debug, Module)]
 pub struct WrapnfoldModel {
     input_proj: Linear,
-    aa_conv: Conv1d,
+    aa_encoder: AaMotifEncoder,
     pos_enc: PositionalEncoding,
     time_proj1: Linear,
     time_proj2: Linear,
@@ -208,10 +292,7 @@ impl WrapnfoldModel {
 
         Self {
             input_proj: LinearConfig::new(INPUT_DIM, d).init(device),
-            aa_conv: Conv1dConfig::new(NUM_AMINO_ACIDS, NUM_AMINO_ACIDS, 15)
-                .with_stride(1)
-                .with_padding(PaddingConfig1d::Same)
-                .init(device),
+            aa_encoder: AaMotifEncoder::new(NUM_AMINO_ACIDS, AA_STEM_DIM, config.dropout, device),
             pos_enc: PositionalEncodingConfig::new(d)
                 .with_max_sequence_size(config.max_seq_len)
                 .init(device),
@@ -254,11 +335,9 @@ impl WrapnfoldModel {
         length_mask: Option<&Tensor<2, Bool>>,
     ) -> DihedralAngleChain {
         let [b, l, _] = noised.vectors.dims();
-        let aa_feats = silu(
-            self.aa_conv
-                .forward(amino_acid_distribution.probabilities.clone().swap_dims(1, 2)),
-        )
-        .swap_dims(1, 2);
+        let aa_feats = self
+            .aa_encoder
+            .forward(amino_acid_distribution.probabilities.clone());
         let x_in = Tensor::cat(vec![noised.vectors, aa_feats], 2);
         let mut h = self.pos_enc.forward(self.input_proj.forward(x_in));
 
