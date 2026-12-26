@@ -62,12 +62,6 @@ struct TrainArgs {
     #[arg(long, default_value_t = 0.1)]
     cfg_dropout_prob: f64,
 
-    #[arg(long, default_value_t = 0.6)]
-    prev_jitter_std: f32,
-
-    #[arg(long, default_value_t = 0.5)]
-    prev_dropout_prob: f64,
-
     #[arg(long, default_value_t = 32)]
     inference_steps: usize,
 
@@ -96,9 +90,6 @@ fn main() -> Result<()> {
                 warmup_steps: args.warmup_steps,
                 grad_clip_norm: args.grad_clip_norm,
                 cfg_dropout_prob: args.cfg_dropout_prob,
-                prev_jitter_std: args.prev_jitter_std,
-                prev_dropout_prob: args.prev_dropout_prob,
-                scale_weights: [0.5, 0.25, 0.25],
                 inference_steps: args.inference_steps,
                 max_valid_items: args.max_valid_items,
                 resume: args.resume,

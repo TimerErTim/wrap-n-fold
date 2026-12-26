@@ -25,7 +25,7 @@ use crate::{
     },
 };
 
-const INPUT_DIM: usize = 4 + 4 + NUM_AMINO_ACIDS;
+const INPUT_DIM: usize = 4 + NUM_AMINO_ACIDS;
 const OUTPUT_DIM: usize = 2;
 
 /// Bidirectional parallel Matrix-memory xLSTM (`mLSTM`) block reusing `burn::nn` modules:
@@ -186,11 +186,10 @@ impl HybridStage {
 #[derive(Debug, Module)]
 pub struct WrapnfoldModel {
     input_proj: Linear,
-    aa_down_k16: Conv1d,
+    aa_conv: Conv1d,
     pos_enc: PositionalEncoding,
     time_proj1: Linear,
     time_proj2: Linear,
-    scale_proj: Linear,
     stages: Vec<HybridStage>,
     out_norm: LayerNorm,
     out_proj: Linear,
@@ -201,21 +200,6 @@ pub struct WrapnfoldModel {
 }
 
 impl WrapnfoldModel {
-    /// Coarse-to-fine downsampling factors; multiplied total is 16 (`L/16 -> L/4 -> L/1`).
-    pub const GOARSITY_FACTORS: [usize; 3] = [4, 4, 1];
-
-    /// Ordered refinement scales from coarsest to finest: `[16, 4, 1]`.
-    pub fn coarsity_schedule() -> [usize; 3] {
-        let total: usize = Self::GOARSITY_FACTORS.iter().product();
-        let mut scales = [1usize; 3];
-        let mut current = total;
-        for (i, slot) in scales.iter_mut().enumerate() {
-            *slot = current;
-            current /= Self::GOARSITY_FACTORS[i];
-        }
-        scales
-    }
-
     pub fn new(config: &WrapnfoldModelConfig, device: &Device) -> Self {
         let d = config.d_model;
         let stages = (0..config.num_layers)
@@ -224,16 +208,15 @@ impl WrapnfoldModel {
 
         Self {
             input_proj: LinearConfig::new(INPUT_DIM, d).init(device),
-            aa_down_k16: Conv1dConfig::new(NUM_AMINO_ACIDS, NUM_AMINO_ACIDS, 16)
-                .with_stride(16)
-                .with_padding(PaddingConfig1d::Valid)
+            aa_conv: Conv1dConfig::new(NUM_AMINO_ACIDS, NUM_AMINO_ACIDS, 15)
+                .with_stride(1)
+                .with_padding(PaddingConfig1d::Same)
                 .init(device),
             pos_enc: PositionalEncodingConfig::new(d)
                 .with_max_sequence_size(config.max_seq_len)
                 .init(device),
             time_proj1: LinearConfig::new(d, d).init(device),
             time_proj2: LinearConfig::new(d, d).init(device),
-            scale_proj: LinearConfig::new(1, d).init(device),
             stages,
             out_norm: LayerNormConfig::new(d).init(device),
             out_proj: LinearConfig::new(d, OUTPUT_DIM).init(device),
@@ -261,36 +244,27 @@ impl WrapnfoldModel {
     }
 
     /// Predicts wrapped angular flow velocity `v_θ ∈ [-π, π)` as a `DihedralAngleChain`
-    /// given noised `x_t`, coarser `previous`, amino acid distribution, timestep `t ∈ [0, 1]`,
-    /// and coarsity scale `k`.
+    /// given noised `x_t`, amino acid distribution (aggregated via local `Conv1d`), and
+    /// timestep `t ∈ [0, 1]`.
     pub fn step(
         &self,
         noised: DihedralSincosChain,
-        previous: DihedralSincosChain,
         amino_acid_distribution: &AminoAcidDistribution,
         t: Tensor<1>,
-        k: Tensor<1, Int>,
         length_mask: Option<&Tensor<2, Bool>>,
     ) -> DihedralAngleChain {
         let [b, l, _] = noised.vectors.dims();
-        let x_in = Tensor::cat(
-            vec![
-                noised.vectors,
-                previous.vectors,
-                amino_acid_distribution.probabilities.clone(),
-            ],
-            2,
-        );
+        let aa_feats = silu(
+            self.aa_conv
+                .forward(amino_acid_distribution.probabilities.clone().swap_dims(1, 2)),
+        )
+        .swap_dims(1, 2);
+        let x_in = Tensor::cat(vec![noised.vectors, aa_feats], 2);
         let mut h = self.pos_enc.forward(self.input_proj.forward(x_in));
 
         // Timestep conditioning [B, 1, D]
         let t_emb = self.time_embedding(t, b).unsqueeze_dim::<3>(1);
         h = h + t_emb;
-
-        // Log-coarsity conditioning [B, 1, D]
-        let k_feat = (k.clone().float() + 1.0).log().unsqueeze_dim::<2>(1);
-        let k_emb = self.scale_proj.forward(k_feat).unsqueeze_dim::<3>(1);
-        h = h + k_emb;
 
         for stage in &self.stages {
             h = stage.forward(h, length_mask);
@@ -308,29 +282,24 @@ impl WrapnfoldModel {
                 &owned_mask
             }
         };
-        DihedralAngleChain::new(out, mask_ref, k)
+        DihedralAngleChain::new(out, mask_ref)
     }
 
     /// Classifier-free guided velocity step blending unconditional and conditioned predictions
     /// in tangent space: `v_cfg = v_uncond + cfg_scale * (v_cond - v_uncond)`.
-    #[allow(clippy::too_many_arguments)]
     pub fn step_cfg(
         &self,
         noised: DihedralSincosChain,
-        previous: DihedralSincosChain,
         amino_acid_distribution: &AminoAcidDistribution,
         t: Tensor<1>,
-        k: Tensor<1, Int>,
         length_mask: Option<&Tensor<2, Bool>>,
         cfg_scale: f64,
     ) -> DihedralAngleChain {
         let [b, l, _] = noised.vectors.dims();
         let cond = self.step(
             noised.clone(),
-            previous.clone(),
             amino_acid_distribution,
             t.clone(),
-            k.clone(),
             length_mask,
         );
         if (cfg_scale - 1.0).abs() < 1e-6 {
@@ -341,7 +310,7 @@ impl WrapnfoldModel {
             amino_acid_distribution.chain_length(),
             &self.device(),
         );
-        let uncond = self.step(noised, previous, &uncond_aa, t, k.clone(), length_mask);
+        let uncond = self.step(noised, &uncond_aa, t, length_mask);
         let blended = uncond.angles.clone() + (cond.angles - uncond.angles) * cfg_scale;
         let owned_mask;
         let mask_ref = match length_mask {
@@ -354,36 +323,10 @@ impl WrapnfoldModel {
                 &owned_mask
             }
         };
-        DihedralAngleChain::new(blended, mask_ref, k)
+        DihedralAngleChain::new(blended, mask_ref)
     }
 
-    /// Downsamples a full-resolution amino acid distribution by 16x using a learned strided
-    /// `Conv1d` that preserves residue order inside each 16-residue window.
-    pub fn downsample_aa_k16(&self, raw_aa: &AminoAcidDistribution) -> AminoAcidDistribution {
-        let [b, l, c] = raw_aa.probabilities.dims();
-        let dev = self.device();
-        let chunks = l.div_ceil(16);
-        let padded_len = chunks * 16;
-        let probs = if padded_len > l {
-            let pad = Tensor::zeros([b, padded_len - l, c], &dev);
-            Tensor::cat(vec![raw_aa.probabilities.clone(), pad], 1)
-        } else {
-            raw_aa.probabilities.clone()
-        };
-        let down = self
-            .aa_down_k16
-            .forward(probs.swap_dims(1, 2))
-            .swap_dims(1, 2);
-        let lengths = raw_aa.lengths.clone().add_scalar(15).div_scalar(16);
-        AminoAcidDistribution {
-            probabilities: down,
-            goarsity: raw_aa.goarsity.clone().mul_scalar(16),
-            lengths,
-        }
-    }
-
-    /// Runs coarse-to-fine flow-matching generation across scales `[16, 4, 1]` using `seed`
-    /// for all initial noise sampling.
+    /// Runs full-resolution Euler flow-matching generation using `seed` for initial noise.
     pub fn run(
         &self,
         amino_acid_distribution: &AminoAcidDistribution,
@@ -394,64 +337,34 @@ impl WrapnfoldModel {
         assert!(steps >= 1, "steps must be >= 1");
         let b = amino_acid_distribution.batch_size();
         let full_len = amino_acid_distribution.chain_length();
-        let schedule = Self::coarsity_schedule();
         let mut rng = StdRng::seed_from_u64(seed);
-
         let dev = self.device();
-        let init_len = full_len.div_ceil(schedule[0]);
-        let mut previous = DihedralAngleChain::zeroes(b, init_len, &dev);
+        let mask = lengths_tensor_to_mask(&amino_acid_distribution.lengths, full_len, &dev);
 
-        for (stage, &scale) in schedule.iter().enumerate() {
-            let stage_len = full_len.div_ceil(scale);
-            let down_aa = if scale == 16 {
-                self.downsample_aa_k16(amino_acid_distribution)
-            } else {
-                amino_acid_distribution.downsample(scale)
-            };
-            let stage_mask = lengths_tensor_to_mask(&down_aa.lengths, stage_len, &dev);
-            let prev_aligned = previous.slice_length(stage_len);
-            let previous_sincos = prev_aligned.sincos();
-            let k_tensor = Tensor::<1, Int>::full([b], scale as i64, &dev);
+        let noise: Vec<Vec<(f32, f32)>> = (0..b)
+            .map(|_| {
+                (0..full_len)
+                    .map(|_| (rng.random_range(-PI..PI), rng.random_range(-PI..PI)))
+                    .collect()
+            })
+            .collect();
+        let mut x_t = DihedralAngleChain::from_dihedrals_vec(noise, full_len, &dev);
 
-            let noise: Vec<Vec<(f32, f32)>> = (0..b)
-                .map(|_| {
-                    (0..stage_len)
-                        .map(|_| (rng.random_range(-PI..PI), rng.random_range(-PI..PI)))
-                        .collect()
-                })
-                .collect();
-            let mut x_t = DihedralAngleChain::from_dihedrals_vec(noise, stage_len, &dev);
-
-            let dt = 1.0 / steps as f64;
-            for i in 0..steps {
-                let t_val = i as f64 * dt;
-                let t_tensor = Tensor::<1>::full([b], t_val, &dev);
-                let v_pred = self.step_cfg(
-                    x_t.clone().sincos(),
-                    previous_sincos.clone(),
-                    &down_aa,
-                    t_tensor,
-                    k_tensor.clone(),
-                    Some(&stage_mask),
-                    cfg_scale,
-                );
-                x_t = DihedralAngleChain::new(
-                    x_t.angles + v_pred.angles * dt,
-                    &stage_mask,
-                    x_t.goarsity,
-                );
-            }
-
-            if stage + 1 < schedule.len() {
-                let next_scale = schedule[stage + 1];
-                let factor = scale / next_scale;
-                previous = x_t.upsample(factor);
-            } else {
-                previous = x_t.slice_length(full_len);
-            }
+        let dt = 1.0 / steps as f64;
+        for i in 0..steps {
+            let t_val = i as f64 * dt;
+            let t_tensor = Tensor::<1>::full([b], t_val, &dev);
+            let v_pred = self.step_cfg(
+                x_t.clone().sincos(),
+                amino_acid_distribution,
+                t_tensor,
+                Some(&mask),
+                cfg_scale,
+            );
+            x_t = DihedralAngleChain::new(x_t.angles + v_pred.angles * dt, &mask);
         }
 
-        previous
+        x_t.slice_length(full_len)
     }
 
     fn time_embedding(&self, t: Tensor<1>, batch_size: usize) -> Tensor<2> {

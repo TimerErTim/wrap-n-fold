@@ -72,9 +72,6 @@ pub struct TrainConfig {
     pub warmup_steps: usize,
     pub grad_clip_norm: f32,
     pub cfg_dropout_prob: f64,
-    pub prev_jitter_std: f32,
-    pub prev_dropout_prob: f64,
-    pub scale_weights: [f32; 3],
     pub inference_steps: usize,
     pub max_valid_items: usize,
     pub resume: Option<usize>,
@@ -98,9 +95,6 @@ impl Default for TrainConfig {
             warmup_steps: 500,
             grad_clip_norm: 0.5,
             cfg_dropout_prob: 0.1,
-            prev_jitter_std: 0.6,
-            prev_dropout_prob: 0.5,
-            scale_weights: [0.5, 0.25, 0.25],
             inference_steps: 32,
             max_valid_items: 512,
             resume: None,
@@ -163,44 +157,15 @@ impl TrainStep for WrapnfoldLearnerModel {
             }
         }
         let xt_angles = batch.x_t.to_angle_chain();
-        // Use learned Conv1d downsampling for k=16 samples while keeping mean-pooled AA for k=4,1.
-        let k16_down = self.model.downsample_aa_k16(&batch.raw_aa_distr);
-        let [b, l_k16, c] = k16_down.probabilities.dims();
-        let k16_padded = if l_k16 < batch.chain_length {
-            let pad = burn::Tensor::zeros(
-                [b, batch.chain_length - l_k16, c],
-                &k16_down.probabilities.device(),
-            );
-            burn::Tensor::cat(vec![k16_down.probabilities, pad], 1)
-        } else {
-            k16_down.probabilities
-        };
-        let is_k16 = batch
-            .k
-            .clone()
-            .equal_elem(16.0)
-            .float()
-            .unsqueeze_dim::<2>(1)
-            .unsqueeze_dim::<3>(2);
-        let aa_probs = batch.aa_distr.probabilities.clone() * (is_k16.clone().neg().add_scalar(1.0))
-            + k16_padded * is_k16;
-        let aa_distr = wrapnfold_model::proteinchains::AminoAcidDistribution {
-            probabilities: aa_probs,
-            goarsity: batch.aa_distr.goarsity.clone(),
-            lengths: batch.aa_distr.lengths.clone(),
-        };
         let v_pred = self.model.step(
             batch.x_t,
-            batch.x_k_pred,
-            &aa_distr,
+            &batch.aa_distr,
             batch.t.clone(),
-            batch.k.int(),
             Some(&batch.length_mask),
         );
         let implied_angles = DihedralAngleChain::new(
             implied_clean_angles(xt_angles.angles, v_pred.angles.clone(), batch.t),
             &batch.length_mask,
-            xt_angles.goarsity,
         );
         let losses = compute_step_loss(
             &v_pred.angles,
@@ -304,9 +269,6 @@ pub fn run_training(config: TrainConfig, device: Device) -> Result<()> {
         config.batch_size,
         config.chain_length,
         config.cfg_dropout_prob,
-        config.prev_jitter_std,
-        config.prev_dropout_prob,
-        config.scale_weights,
         device.clone(),
     );
     let valid_len = valid.len().min(config.max_valid_items);

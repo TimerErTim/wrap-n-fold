@@ -41,18 +41,16 @@ fn make_structure(len: usize) -> LoadedStructure {
 }
 
 #[test]
-fn train_batcher_pads_to_exact_chain_length_with_per_sample_coarsity() {
+fn train_batcher_pads_to_exact_chain_length() {
     let dev = Device::flex();
     let chain_length = 20;
-    let batcher = TrainBatcher::new(7, chain_length, 0.0, 0.6, 0.0, [0.5, 0.25, 0.25]);
+    let batcher = TrainBatcher::new(7, chain_length, 0.0);
     let items = vec![make_structure(10), make_structure(45)];
     let batch = batcher.batch(items, &dev);
 
     assert_eq!(batch.batch_size, 2);
-    // Exact configured length (no rounding up to multiple of coarsity)
     assert_eq!(batch.chain_length, chain_length);
     assert_eq!(batch.x_t.vectors.dims(), [2, chain_length, 4]);
-    assert_eq!(batch.x_k_pred.vectors.dims(), [2, chain_length, 4]);
     assert_eq!(batch.target_angles.angles.dims(), [2, chain_length, 2]);
     assert_eq!(batch.target_velocity.dims(), [2, chain_length, 2]);
     assert_eq!(
@@ -62,13 +60,12 @@ fn train_batcher_pads_to_exact_chain_length_with_per_sample_coarsity() {
     assert_eq!(batch.aa_distr.probabilities.dims(), [2, chain_length, 20]);
     assert_eq!(batch.length_mask.dims(), [2, chain_length]);
     assert_eq!(batch.t.dims(), [2]);
-    assert_eq!(batch.k.dims(), [2]);
 }
 
 #[test]
 fn train_batcher_applies_cfg_dropout_deterministically() {
     let dev = Device::flex();
-    let batcher = TrainBatcher::new(42, 32, 1.0, 0.0, 0.5, [0.5, 0.25, 0.25]);
+    let batcher = TrainBatcher::new(42, 32, 1.0);
     let batch = batcher.batch(vec![make_structure(16)], &dev);
     let probs: Vec<f32> = batch.aa_distr.probabilities.to_data().try_to_vec().unwrap();
     assert!(probs.iter().all(|&p| p == 0.0));

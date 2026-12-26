@@ -18,11 +18,8 @@ pub struct InferenceBatch {
 #[derive(Debug, Clone)]
 pub struct TrainBatch {
     pub aa_distr: AminoAcidDistribution,
-    pub raw_aa_distr: AminoAcidDistribution,
     pub x_t: DihedralSincosChain,
-    pub x_k_pred: DihedralSincosChain,
     pub t: Tensor<1>,
-    pub k: Tensor<1>,
 
     pub target_angles: DihedralAngleChain,
     pub target_velocity: Tensor<3>,

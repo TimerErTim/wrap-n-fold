@@ -1,6 +1,6 @@
 use std::f32::consts::PI;
 
-use burn::tensor::{Bool, Device, Int, Tensor, TensorData};
+use burn::tensor::{Bool, Device, Tensor, TensorData};
 use wrapnfold_model::{
     config::{LossConfig, WrapnfoldModelConfig},
     domain::{
@@ -99,25 +99,10 @@ fn amino_acid_distribution_handles_unknown_and_cfg_dropout() {
     let b0_len = 4 * NUM_AMINO_ACIDS;
     assert!(dvals[..b0_len].iter().all(|&v| v == 0.0));
     assert!(dvals[b0_len..].contains(&1.0));
-
-    let down = dist.downsample(2);
-    assert_eq!(down.probabilities.dims(), [2, 2, NUM_AMINO_ACIDS]);
-
-    // [Ala, Val, 0, 0] with length=2 downsampled by 4 must yield [Ala: 0.5, Val: 0.5], not 0.25.
-    let short_aa = AminoAcidDistribution::from_vec(
-        vec![vec![AminoAcid::Ala, AminoAcid::Val]],
-        4,
-        &dev,
-    );
-    let short_down = short_aa.downsample(4);
-    assert_eq!(short_down.probabilities.dims(), [1, 1, NUM_AMINO_ACIDS]);
-    let sv: Vec<f32> = short_down.probabilities.to_data().try_to_vec().unwrap();
-    assert!(approx_eq(sv[AminoAcid::Ala as usize], 0.5, 1e-5));
-    assert!(approx_eq(sv[AminoAcid::Val as usize], 0.5, 1e-5));
 }
 
 #[test]
-fn dihedral_sincos_roundtrip_and_scaling() {
+fn dihedral_sincos_roundtrip() {
     let dev = cpu();
     let orig = vec![vec![(-1.1f32, -0.7), (2.0, -2.5), (0.3, 1.2), (-2.9, 2.8)]];
     let chain = DihedralAngleChain::from_dihedrals_vec(orig.clone(), 4, &dev);
@@ -128,23 +113,6 @@ fn dihedral_sincos_roundtrip_and_scaling() {
     for (x, y) in a.iter().zip(b.iter()) {
         assert!(approx_eq(*x, *y, 1e-4), "roundtrip mismatch: {x} vs {y}");
     }
-
-    let down = chain.downsample(2);
-    assert_eq!(down.angles.dims(), [1, 2, 2]);
-    let up = down.upsample(2);
-    assert_eq!(up.angles.dims(), [1, 4, 2]);
-
-    // Padded slots beyond length=2 must be ignored when downsampling by 4.
-    let mut padded_chain = DihedralAngleChain::from_dihedrals_vec(
-        vec![vec![(0.5, -0.5), (0.5, -0.5), (2.5, -2.5), (2.5, -2.5)]],
-        4,
-        &dev,
-    );
-    padded_chain.lengths = Tensor::<1, Int>::full([1], 2i64, &dev);
-    let masked_down = padded_chain.downsample(4);
-    let md: Vec<f32> = masked_down.angles.to_data().try_to_vec().unwrap();
-    assert!(approx_eq(md[0], 0.5, 1e-4));
-    assert!(approx_eq(md[1], -0.5, 1e-4));
 }
 
 #[test]
@@ -205,7 +173,6 @@ fn loss_ignores_padded_residues_and_is_zero_on_exact_match() {
     let t = Tensor::<1>::from_floats([0.4], &dev);
     let implied_angles = DihedralAngleChain {
         angles: implied_clean_angles(xt, vel.clone(), t),
-        goarsity: target.goarsity.clone(),
         lengths: target.lengths.clone(),
     };
     let flow = compute_step_loss(
@@ -224,9 +191,7 @@ fn loss_ignores_padded_residues_and_is_zero_on_exact_match() {
 }
 
 #[test]
-fn model_coarsity_schedule_step_cfg_and_run() {
-    assert_eq!(WrapnfoldModel::coarsity_schedule(), [16, 4, 1]);
-
+fn model_step_cfg_and_run() {
     let dev = cpu();
     let cfg = WrapnfoldModelConfig::new()
         .with_d_model(32)
@@ -244,17 +209,15 @@ fn model_coarsity_schedule_step_cfg_and_run() {
         &dev,
     );
     let noised = DihedralAngleChain::random_uniform(2, 16, &dev).sincos();
-    let prev = DihedralAngleChain::zeroes(2, 16, &dev).sincos();
     let t = Tensor::<1>::from_floats([0.2, 0.8], &dev);
-    let k = Tensor::<1, Int>::from_data(TensorData::new(vec![4i64, 1i64], [2]), &dev);
     let mask = lengths_to_mask(&[16, 12], 16, &dev);
 
-    let cond = model.step(noised.clone(), prev.clone(), &aa, t.clone(), k.clone(), Some(&mask));
+    let cond = model.step(noised.clone(), &aa, t.clone(), Some(&mask));
     assert_eq!(cond.angles.dims(), [2, 16, 2]);
     let cond_lengths: Vec<i64> = cond.lengths.to_data().iter::<i64>().collect();
     assert_eq!(cond_lengths, vec![16, 12]);
 
-    let cfg1 = model.step_cfg(noised, prev, &aa, t, k, Some(&mask), 1.0);
+    let cfg1 = model.step_cfg(noised, &aa, t, Some(&mask), 1.0);
     let c1: Vec<f32> = cond.angles.to_data().try_to_vec().unwrap();
     let c2: Vec<f32> = cfg1.angles.to_data().try_to_vec().unwrap();
     for (a, b) in c1.iter().zip(c2.iter()) {

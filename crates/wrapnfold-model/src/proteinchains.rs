@@ -14,21 +14,15 @@ use crate::domain::{
 #[derive(Debug, Clone)]
 pub struct DihedralAngleChain {
     pub angles: Tensor<3>,
-    pub goarsity: Tensor<1, Int>,
     pub lengths: Tensor<1, Int>,
 }
 
 impl DihedralAngleChain {
     /// Creates a chain from raw angles wrapped onto `[-π, π)` using `length_mask` for valid lengths.
-    pub fn new(
-        angles: Tensor<3>,
-        length_mask: &Tensor<2, Bool>,
-        goarsity: Tensor<1, Int>,
-    ) -> Self {
+    pub fn new(angles: Tensor<3>, length_mask: &Tensor<2, Bool>) -> Self {
         let lengths = length_mask.clone().int().sum_dim(1).squeeze_dim::<1>(1);
         Self {
             angles: wrap_torus(angles),
-            goarsity,
             lengths,
         }
     }
@@ -40,7 +34,6 @@ impl DihedralAngleChain {
                 Distribution::Uniform(-PI, PI),
                 device,
             ),
-            goarsity: Tensor::ones([batch_size], device),
             lengths: Tensor::full([batch_size], chain_length as i64, device),
         }
     }
@@ -69,91 +62,18 @@ impl DihedralAngleChain {
         let angles = Tensor::<1>::from_data(data.as_slice(), device)
             .reshape([batch_size, chain_length, 2]);
         let lengths = Tensor::<1, Int>::from_data(TensorData::new(lengths_vec, [batch_size]), device);
-        Self {
-            angles,
-            goarsity: Tensor::ones([batch_size], device),
-            lengths,
-        }
+        Self { angles, lengths }
     }
 
     pub fn zeroes(batch_size: usize, chain_length: usize, device: &Device) -> Self {
         Self {
             angles: Tensor::zeros([batch_size, chain_length, 2], device),
-            goarsity: Tensor::ones([batch_size], device),
             lengths: Tensor::full([batch_size], chain_length as i64, device),
         }
     }
 
     pub fn sincos(self) -> DihedralSincosChain {
         self.into()
-    }
-
-    pub fn downsample(&self, window: usize) -> Self {
-        if window <= 1 {
-            return self.clone();
-        }
-        let [b, l, c] = self.angles.dims();
-        let device = self.angles.device();
-        let chunks = l.div_ceil(window);
-        let padded_len = chunks * window;
-
-        let mask = lengths_tensor_to_mask(&self.lengths, l, &device)
-            .float()
-            .unsqueeze_dim::<3>(2);
-
-        let (angles, mask) = if padded_len > l {
-            let angle_pad = Tensor::zeros([b, padded_len - l, c], &device);
-            let mask_pad = Tensor::zeros([b, padded_len - l, 1], &device);
-            (
-                Tensor::cat(vec![self.angles.clone(), angle_pad], 1),
-                Tensor::cat(vec![mask, mask_pad], 1),
-            )
-        } else {
-            (self.angles.clone(), mask)
-        };
-
-        let angles_chunked = angles.reshape([b, chunks, window, c]);
-        let mask_chunked = mask.reshape([b, chunks, window, 1]);
-        let valid_counts = mask_chunked.clone().sum_dim(2).clamp_min(1.0);
-
-        let mean_sin = ((angles_chunked.clone().sin() * mask_chunked.clone()).sum_dim(2)
-            / valid_counts.clone())
-        .squeeze_dim::<3>(2);
-        let mean_cos = ((angles_chunked.cos() * mask_chunked).sum_dim(2) / valid_counts)
-            .squeeze_dim::<3>(2);
-
-        let down_angles = mean_sin.atan2(mean_cos);
-        let goarsity = self.goarsity.clone().mul_scalar(window as i64);
-        let lengths = self
-            .lengths
-            .clone()
-            .add_scalar((window - 1) as i64)
-            .div_scalar(window as i64);
-        Self {
-            angles: down_angles,
-            goarsity,
-            lengths,
-        }
-    }
-
-    pub fn upsample(&self, scale: usize) -> Self {
-        if scale <= 1 {
-            return self.clone();
-        }
-        let [b, l, c] = self.angles.dims();
-        let angles = self
-            .angles
-            .clone()
-            .unsqueeze_dim::<4>(2)
-            .repeat_dim(2, scale)
-            .reshape([b, l * scale, c]);
-        let goarsity = self.goarsity.clone().div_scalar(scale as i64);
-        let lengths = self.lengths.clone().mul_scalar(scale as i64);
-        Self {
-            angles,
-            goarsity,
-            lengths,
-        }
     }
 
     pub fn slice_length(&self, target_len: usize) -> Self {
@@ -168,17 +88,12 @@ impl DihedralAngleChain {
             Tensor::cat(vec![self.angles.clone(), pad], 1)
         };
         let lengths = self.lengths.clone().clamp_max(target_len as i64);
-        Self {
-            angles,
-            goarsity: self.goarsity.clone(),
-            lengths,
-        }
+        Self { angles, lengths }
     }
 
     pub fn to_device(self, device: &Device) -> Self {
         Self {
             angles: self.angles.to_device(device),
-            goarsity: self.goarsity.to_device(device),
             lengths: self.lengths.to_device(device),
         }
     }
@@ -296,7 +211,6 @@ impl Sub<&DihedralAngleChain> for &DihedralAngleChain {
 #[derive(Debug, Clone)]
 pub struct DihedralSincosChain {
     pub vectors: Tensor<3>,
-    pub goarsity: Tensor<1, Int>,
     pub lengths: Tensor<1, Int>,
 }
 
@@ -310,7 +224,6 @@ impl From<DihedralAngleChain> for DihedralSincosChain {
 
         Self {
             vectors,
-            goarsity: chain.goarsity,
             lengths: chain.lengths,
         }
     }
@@ -325,7 +238,6 @@ impl DihedralSincosChain {
         let angles = sin.atan2(cos);
         DihedralAngleChain {
             angles,
-            goarsity: self.goarsity.clone(),
             lengths: self.lengths.clone(),
         }
     }
@@ -333,7 +245,6 @@ impl DihedralSincosChain {
     pub fn to_device(self, device: &Device) -> Self {
         Self {
             vectors: self.vectors.to_device(device),
-            goarsity: self.goarsity.to_device(device),
             lengths: self.lengths.to_device(device),
         }
     }
@@ -344,7 +255,6 @@ impl DihedralSincosChain {
 #[derive(Debug, Clone)]
 pub struct AminoAcidDistribution {
     pub probabilities: Tensor<3>,
-    pub goarsity: Tensor<1, Int>,
     pub lengths: Tensor<1, Int>,
 }
 
@@ -379,7 +289,6 @@ impl AminoAcidDistribution {
 
         Self {
             probabilities,
-            goarsity: Tensor::ones([batch_size], device),
             lengths,
         }
     }
@@ -387,7 +296,6 @@ impl AminoAcidDistribution {
     pub fn zeros(batch_size: usize, chain_length: usize, device: &Device) -> Self {
         Self {
             probabilities: Tensor::zeros([batch_size, chain_length, NUM_AMINO_ACIDS], device),
-            goarsity: Tensor::ones([batch_size], device),
             lengths: Tensor::full([batch_size], chain_length as i64, device),
         }
     }
@@ -402,7 +310,6 @@ impl AminoAcidDistribution {
             .unsqueeze_dim::<3>(2);
         Self {
             probabilities: self.probabilities.clone() * keep,
-            goarsity: self.goarsity.clone(),
             lengths: self.lengths.clone(),
         }
     }
@@ -410,7 +317,6 @@ impl AminoAcidDistribution {
     pub fn to_device(self, device: &Device) -> Self {
         Self {
             probabilities: self.probabilities.to_device(device),
-            goarsity: self.goarsity.to_device(device),
             lengths: self.lengths.to_device(device),
         }
     }
@@ -421,48 +327,6 @@ impl AminoAcidDistribution {
 
     pub fn chain_length(&self) -> usize {
         self.probabilities.dims()[1]
-    }
-
-    pub fn downsample(&self, window: usize) -> Self {
-        if window <= 1 {
-            return self.clone();
-        }
-        let [b, l, c] = self.probabilities.dims();
-        let device = self.probabilities.device();
-        let chunks = l.div_ceil(window);
-        let padded_len = chunks * window;
-
-        let mask = lengths_tensor_to_mask(&self.lengths, l, &device)
-            .float()
-            .unsqueeze_dim::<3>(2);
-
-        let (probs, mask) = if padded_len > l {
-            let prob_pad = Tensor::zeros([b, padded_len - l, c], &device);
-            let mask_pad = Tensor::zeros([b, padded_len - l, 1], &device);
-            (
-                Tensor::cat(vec![self.probabilities.clone(), prob_pad], 1),
-                Tensor::cat(vec![mask, mask_pad], 1),
-            )
-        } else {
-            (self.probabilities.clone(), mask)
-        };
-
-        let probs_chunked = probs.reshape([b, chunks, window, c]);
-        let mask_chunked = mask.reshape([b, chunks, window, 1]);
-        let valid_counts = mask_chunked.clone().sum_dim(2).clamp_min(1.0);
-        let probabilities = ((probs_chunked * mask_chunked).sum_dim(2) / valid_counts)
-            .squeeze_dim::<3>(2);
-        let goarsity = self.goarsity.clone().mul_scalar(window as i64);
-        let lengths = self
-            .lengths
-            .clone()
-            .add_scalar((window - 1) as i64)
-            .div_scalar(window as i64);
-        Self {
-            probabilities,
-            goarsity,
-            lengths,
-        }
     }
 }
 
