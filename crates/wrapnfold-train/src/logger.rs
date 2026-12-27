@@ -2,7 +2,7 @@ use std::{
     fs::File,
     path::Path,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
 };
@@ -17,9 +17,18 @@ use burn::train::{
 };
 use rustc_hash::FxHashMap;
 
+#[derive(Debug, Clone)]
+pub struct PendingImage {
+    pub tag: String,
+    pub width: i32,
+    pub height: i32,
+    pub png_bytes: Vec<u8>,
+}
+
 pub struct TensorboardLogger {
     writer: tboard::EventWriter<File>,
     current_train_step: Arc<AtomicUsize>,
+    pending_images: Arc<Mutex<Vec<PendingImage>>>,
     id_to_definition: FxHashMap<MetricId, MetricDefinition>,
 }
 
@@ -28,12 +37,17 @@ impl TensorboardLogger {
         Ok(Self {
             writer: tboard::EventWriter::create(logdir).context("Failed to create event writer")?,
             current_train_step: Arc::new(AtomicUsize::new(0)),
+            pending_images: Arc::new(Mutex::new(Vec::new())),
             id_to_definition: FxHashMap::default(),
         })
     }
 
     pub fn step_counter(&self) -> Arc<AtomicUsize> {
         Arc::clone(&self.current_train_step)
+    }
+
+    pub fn pending_images(&self) -> Arc<Mutex<Vec<PendingImage>>> {
+        Arc::clone(&self.pending_images)
     }
 
     pub fn set_step(&self, step: usize) {
@@ -53,6 +67,19 @@ impl TensorboardLogger {
         self.writer
             .write_scalar(step, tag, value)
             .context("Failed to write scalar to TensorBoard")
+    }
+
+    pub fn log_image(
+        &mut self,
+        tag: &str,
+        width: i32,
+        height: i32,
+        png_bytes: Vec<u8>,
+    ) -> Result<()> {
+        let step = self.current_step() as i64;
+        self.writer
+            .write_image(step, tag, width, height, 3, png_bytes)
+            .context("Failed to write image to TensorBoard")
     }
 
     pub fn flush(&mut self) -> Result<()> {
@@ -100,6 +127,14 @@ impl MetricLogger for TensorboardLogger {
     }
 
     fn log_epoch_summary(&mut self, _summary: EpochSummary) {
+        let step = self.current_step() as i64;
+        if let Ok(mut pending) = self.pending_images.lock() {
+            for img in pending.drain(..) {
+                let _ = self
+                    .writer
+                    .write_image(step, &img.tag, img.width, img.height, 3, img.png_bytes);
+            }
+        }
         let _ = self.writer.flush();
     }
 }

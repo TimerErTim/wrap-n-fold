@@ -3,7 +3,7 @@
 use std::{
     path::PathBuf,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
@@ -48,8 +48,12 @@ use wrapnfold_model::{
 
 pub mod logger;
 pub mod metrics;
+pub mod render;
 
-use logger::TensorboardLogger;
+use logger::{PendingImage, TensorboardLogger};
+use render::render_backbone_overlay_png;
+
+const VIZ_SAMPLES_PER_EPOCH: usize = 4;
 use metrics::{
     AngularMaeMetric, AngularRmseMetric, BackboneRmsdMetric, CaRmsdMetric, ClashLossMetric,
     ClashRateMetric, DistogramLossMetric, GeodesicLossMetric, InferenceStepOutput, LddtMetric,
@@ -118,6 +122,12 @@ pub struct WrapnfoldLearnerModel {
     step_counter: Arc<AtomicUsize>,
     #[module(skip)]
     in_valid: Arc<AtomicBool>,
+    #[module(skip)]
+    log_dir: PathBuf,
+    #[module(skip)]
+    pending_images: Arc<Mutex<Vec<PendingImage>>>,
+    #[module(skip)]
+    viz_samples_taken: Arc<AtomicUsize>,
 }
 
 impl WrapnfoldLearnerModel {
@@ -127,6 +137,8 @@ impl WrapnfoldLearnerModel {
         inference_steps: usize,
         valid_seed: u64,
         step_counter: Arc<AtomicUsize>,
+        log_dir: PathBuf,
+        pending_images: Arc<Mutex<Vec<PendingImage>>>,
     ) -> Self {
         step_counter.store(model.train_step(), Ordering::Relaxed);
         Self {
@@ -136,6 +148,9 @@ impl WrapnfoldLearnerModel {
             valid_seed,
             step_counter,
             in_valid: Arc::new(AtomicBool::new(false)),
+            log_dir,
+            pending_images,
+            viz_samples_taken: Arc::new(AtomicUsize::new(0)),
         }
     }
 }
@@ -207,6 +222,7 @@ impl InferenceStep for WrapnfoldLearnerModel {
     fn step(&self, batch: Self::Input) -> Self::Output {
         if !self.in_valid.swap(true, Ordering::Relaxed) {
             batch.target_angles.angles.device().memory_cleanup();
+            self.viz_samples_taken.store(0, Ordering::Relaxed);
         }
         let pred = self
             .model
@@ -217,6 +233,22 @@ impl InferenceStep for WrapnfoldLearnerModel {
                 self.valid_seed,
             )
             .slice_length(batch.chain_length);
+        let taken = self.viz_samples_taken.load(Ordering::Relaxed);
+        if taken < VIZ_SAMPLES_PER_EPOCH {
+            let take = (VIZ_SAMPLES_PER_EPOCH - taken).min(batch.batch_size);
+            self.viz_samples_taken
+                .store(taken + take, Ordering::Relaxed);
+            capture_validation_viz(
+                &pred,
+                &batch.target_angles,
+                &batch.aa_distr,
+                taken,
+                take,
+                self.step_counter.load(Ordering::Relaxed),
+                &self.log_dir,
+                &self.pending_images,
+            );
+        }
         let losses = compute_basic_loss(
             &pred,
             &batch.target_angles,
@@ -239,6 +271,7 @@ pub fn run_training(config: TrainConfig, device: Device) -> Result<()> {
     let mut rng = StdRng::seed_from_u64(config.seed);
     let tb = TensorboardLogger::new(&config.log_dir)?;
     let step_counter = tb.step_counter();
+    let pending_images = tb.pending_images();
 
     let model_device = if device.is_autodiff() {
         device.clone()
@@ -252,6 +285,8 @@ pub fn run_training(config: TrainConfig, device: Device) -> Result<()> {
         config.inference_steps,
         config.seed.wrapping_add(1_000_003),
         step_counter,
+        config.log_dir.clone(),
+        pending_images,
     );
     let optim = AdamWConfig::new()
         .with_grad_clipping(
@@ -508,4 +543,100 @@ fn evaluate_batch(
         acc.ramachandran.rama_z *= inv;
     }
     acc
+}
+
+#[allow(clippy::too_many_arguments)]
+fn capture_validation_viz(
+    pred: &DihedralAngleChain,
+    target: &DihedralAngleChain,
+    aa: &wrapnfold_model::proteinchains::AminoAcidDistribution,
+    start_idx: usize,
+    take: usize,
+    step: usize,
+    log_dir: &std::path::Path,
+    pending_images: &Arc<Mutex<Vec<PendingImage>>>,
+) {
+    let [batch_size, seq_len, _] = target.angles.dims();
+    let count = take.min(batch_size);
+    if count == 0 {
+        return;
+    }
+
+    let pred_coords_vec: Vec<f32> =
+        ChainBackboneCoordinates::from_torsion_angled_chain(pred.clone())
+            .coordinates
+            .to_data()
+            .try_to_vec()
+            .unwrap_or_default();
+    let target_coords_vec: Vec<f32> =
+        ChainBackboneCoordinates::from_torsion_angled_chain(target.clone())
+            .coordinates
+            .to_data()
+            .try_to_vec()
+            .unwrap_or_default();
+    let lengths: Vec<usize> = target
+        .lengths
+        .to_data()
+        .iter::<i64>()
+        .map(|v| v.max(0) as usize)
+        .collect();
+
+    let pred_pdbs = pred.to_pdb_strings(Some(aa), 'A');
+    let target_pdbs = target.to_pdb_strings(Some(aa), 'A');
+    let pdb_dir = log_dir.join("pdbs");
+    let _ = std::fs::create_dir_all(&pdb_dir);
+
+    let mut queue = pending_images.lock().ok();
+    for b in 0..count {
+        let sample_idx = start_idx + b;
+        let valid_len = lengths.get(b).copied().unwrap_or(0).min(seq_len);
+        if valid_len == 0 {
+            continue;
+        }
+        let coord_base = b * seq_len * 3 * 3;
+        let pred_ca: Vec<[f32; 3]> = (0..valid_len)
+            .map(|i| {
+                let idx = coord_base + (i * 3 + 1) * 3;
+                [
+                    pred_coords_vec[idx],
+                    pred_coords_vec[idx + 1],
+                    pred_coords_vec[idx + 2],
+                ]
+            })
+            .collect();
+        let target_ca: Vec<[f32; 3]> = (0..valid_len)
+            .map(|i| {
+                let idx = coord_base + (i * 3 + 1) * 3;
+                [
+                    target_coords_vec[idx],
+                    target_coords_vec[idx + 1],
+                    target_coords_vec[idx + 2],
+                ]
+            })
+            .collect();
+
+        if let Ok(img) = render_backbone_overlay_png(&pred_ca, &target_ca)
+            && let Some(ref mut pending) = queue
+        {
+            pending.push(PendingImage {
+                tag: format!("valid/structure_overlay_{sample_idx}"),
+                width: img.width as i32,
+                height: img.height as i32,
+                png_bytes: img.png_bytes,
+            });
+        }
+
+        if let Some(pdb) = pred_pdbs.get(b) {
+            let _ = std::fs::write(
+                pdb_dir.join(format!("step_{step}_sample_{sample_idx}_pred.pdb")),
+                pdb,
+            );
+        }
+        if let Some(pdb) = target_pdbs.get(b) {
+            let _ = std::fs::write(
+                pdb_dir.join(format!("step_{step}_sample_{sample_idx}_target.pdb")),
+                pdb,
+            );
+        }
+    }
 }

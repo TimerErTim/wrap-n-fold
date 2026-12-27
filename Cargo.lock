@@ -8452,6 +8452,7 @@ dependencies = [
  "burn",
  "clap",
  "llvm-sys",
+ "png",
  "rand 0.10.5",
  "rustc-hash 2.1.2",
  "serde",

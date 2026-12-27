@@ -337,6 +337,59 @@ fn aligned_pairs(pred: &[[f32; 3]], target: &[[f32; 3]]) -> Vec<([f64; 3], [f64;
         .collect()
 }
 
+/// Kabsch-aligns `pred` onto centered `target`, returning `(aligned_pred, centered_target)`.
+pub fn align_coords(pred: &[[f32; 3]], target: &[[f32; 3]]) -> (Vec<[f32; 3]>, Vec<[f32; 3]>) {
+    let pairs = aligned_pairs(pred, target);
+    let mut aligned_pred = Vec::with_capacity(pairs.len());
+    let mut centered_target = Vec::with_capacity(pairs.len());
+    for (p, t) in pairs {
+        aligned_pred.push([p[0] as f32, p[1] as f32, p[2] as f32]);
+        centered_target.push([t[0] as f32, t[1] as f32, t[2] as f32]);
+    }
+    (aligned_pred, centered_target)
+}
+
+/// Returns orthonormal principal axes `[pc1, pc2, pc3]` ordered by descending variance.
+pub fn principal_axes(pts: &[[f32; 3]]) -> [[f32; 3]; 3] {
+    if pts.len() < 3 {
+        return [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    }
+    let c = centroid(pts);
+    let mut cov = [[0.0f64; 3]; 3];
+    for p in pts {
+        let d = [
+            (p[0] - c[0]) as f64,
+            (p[1] - c[1]) as f64,
+            (p[2] - c[2]) as f64,
+        ];
+        for i in 0..3 {
+            for j in 0..3 {
+                cov[i][j] += d[i] * d[j];
+            }
+        }
+    }
+    let (eigvals, v) = jacobi_eigen_3x3(cov);
+    let mut order = [0usize, 1, 2];
+    order.sort_by(|&a, &b| eigvals[b].partial_cmp(&eigvals[a]).unwrap_or(std::cmp::Ordering::Equal));
+    [
+        [
+            v[0][order[0]] as f32,
+            v[1][order[0]] as f32,
+            v[2][order[0]] as f32,
+        ],
+        [
+            v[0][order[1]] as f32,
+            v[1][order[1]] as f32,
+            v[2][order[1]] as f32,
+        ],
+        [
+            v[0][order[2]] as f32,
+            v[1][order[2]] as f32,
+            v[2][order[2]] as f32,
+        ],
+    ]
+}
+
 pub fn kabsch_rmsd(pred: &[[f32; 3]], target: &[[f32; 3]]) -> f32 {
     let pairs = aligned_pairs(pred, target);
     if pairs.is_empty() {

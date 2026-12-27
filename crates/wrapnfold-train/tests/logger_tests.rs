@@ -79,3 +79,47 @@ fn tensorboard_logger_preserves_previous_logs_on_reopen() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn render_backbone_overlay_outputs_valid_png_and_logs_image() {
+    let target: Vec<[f32; 3]> = (0..20)
+        .map(|i| {
+            let t = i as f32 * 0.6;
+            [t * 1.5, t.sin() * 3.0, t.cos() * 3.0]
+        })
+        .collect();
+    let pred: Vec<[f32; 3]> = target
+        .iter()
+        .enumerate()
+        .map(|(i, p)| [p[0] + 0.5, p[1] + (i as f32 * 0.2).sin(), p[2] - 0.3])
+        .collect();
+
+    let img = wrapnfold_train::render::render_backbone_overlay_png(&pred, &target).unwrap();
+    assert_eq!(img.width, 1024);
+    assert_eq!(img.height, 512);
+    assert!(img.png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+    let empty = wrapnfold_train::render::render_backbone_overlay_png(&[], &[]).unwrap();
+    assert!(empty.png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+    let dir = std::env::temp_dir().join(format!("wrapnfold_tb_img_test_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let mut logger = TensorboardLogger::new(&dir).unwrap();
+    logger.set_step(5);
+    logger
+        .log_image(
+            "valid/structure_overlay_0",
+            img.width as i32,
+            img.height as i32,
+            img.png_bytes,
+        )
+        .unwrap();
+    logger.flush().unwrap();
+
+    let files = event_files(&dir);
+    assert_eq!(files.len(), 1);
+    assert!(fs::metadata(&files[0]).unwrap().len() > 100);
+
+    let _ = fs::remove_dir_all(&dir);
+}
