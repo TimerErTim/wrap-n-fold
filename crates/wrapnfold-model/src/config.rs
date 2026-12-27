@@ -55,7 +55,7 @@ pub struct LossConfig {
     #[config(default = 0.5)]
     pub geodesic_alpha: f32,
     /// Weight for the pairwise backbone Euclidean distogram Huber loss.
-    #[config(default = 0.5)]
+    #[config(default = 0.0)]
     pub distogram_lambda: f32,
     /// Transition delta (in Å) between quadratic and linear regimes of the distogram Huber loss.
     #[config(default = 1.0)]
@@ -64,7 +64,7 @@ pub struct LossConfig {
     #[config(default = 100.0)]
     pub distogram_distance_clamp: f32,
     /// Weight for the non-bonded steric clash penalty (`|i - j| > 3`).
-    #[config(default = 1.0)]
+    #[config(default = 0.0)]
     pub clash_lambda: f32,
     /// Minimum allowed non-bonded atom distance (in Å) before incurring a clash penalty.
     #[config(default = 2.0)]

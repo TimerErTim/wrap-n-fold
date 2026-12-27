@@ -68,6 +68,15 @@ struct TrainArgs {
     #[arg(long, default_value_t = 512)]
     max_valid_items: usize,
 
+    #[arg(long, default_value_t = 0.5)]
+    geodesic_lambda: f32,
+
+    #[arg(long, default_value_t = 0.0)]
+    distogram_lambda: f32,
+
+    #[arg(long, default_value_t = 0.0)]
+    clash_lambda: f32,
+
     #[arg(long)]
     resume: Option<usize>,
 }
@@ -94,7 +103,10 @@ fn main() -> Result<()> {
                 max_valid_items: args.max_valid_items,
                 resume: args.resume,
                 model_config: WrapnfoldModelConfig::default(),
-                loss_config: LossConfig::default(),
+                loss_config: LossConfig::default()
+                    .with_geodesic_lambda(args.geodesic_lambda)
+                    .with_distogram_lambda(args.distogram_lambda)
+                    .with_clash_lambda(args.clash_lambda),
             };
             let device = default_device();
             run_training(cfg, device)?;

@@ -49,10 +49,16 @@ pub fn compute_step_loss(
         length_mask,
         cfg,
     );
-    let total_loss = velocity_mse_loss.clone()
-        + endpoint.geodesic_loss.clone() * cfg.geodesic_lambda
-        + endpoint.distogram_loss.clone() * cfg.distogram_lambda
-        + endpoint.clash_loss.clone() * cfg.clash_lambda;
+    let mut total_loss = velocity_mse_loss.clone();
+    if cfg.geodesic_lambda != 0.0 {
+        total_loss = total_loss + endpoint.geodesic_loss.clone() * cfg.geodesic_lambda;
+    }
+    if cfg.distogram_lambda != 0.0 {
+        total_loss = total_loss + endpoint.distogram_loss.clone() * cfg.distogram_lambda;
+    }
+    if cfg.clash_lambda != 0.0 {
+        total_loss = total_loss + endpoint.clash_loss.clone() * cfg.clash_lambda;
+    }
     LossMetrics {
         velocity_mse_loss,
         geodesic_loss: endpoint.geodesic_loss,
