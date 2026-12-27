@@ -10,7 +10,10 @@ use std::{
 
 use anyhow::Result;
 use burn::{
-    data::dataset::{Dataset, transform::PartialDataset},
+    data::{
+        dataloader::batcher::Batcher,
+        dataset::{Dataset, transform::PartialDataset},
+    },
     module::Module,
     optim::{
         AdamWConfig, GradientsParams, ModuleOptimizer,
@@ -33,7 +36,8 @@ use burn::{
 };
 use rand::{SeedableRng, rngs::StdRng};
 use wrapnfold_dataload::{
-    ClusterLevel, inference_batch_loader, load_train_test_split, train_batch_loader,
+    ClusterLevel, InferenceBatcher, inference_batch_loader, load_train_test_split,
+    train_batch_loader,
 };
 use wrapnfold_model::{
     config::{LossConfig, WrapnfoldModelConfig},
@@ -127,10 +131,11 @@ pub struct WrapnfoldLearnerModel {
     #[module(skip)]
     pending_images: Arc<Mutex<Vec<PendingImage>>>,
     #[module(skip)]
-    viz_samples_taken: Arc<AtomicUsize>,
+    viz_samples: Arc<Vec<InferenceBatch>>,
 }
 
 impl WrapnfoldLearnerModel {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         model: WrapnfoldModel,
         loss_config: LossConfig,
@@ -139,6 +144,7 @@ impl WrapnfoldLearnerModel {
         step_counter: Arc<AtomicUsize>,
         log_dir: PathBuf,
         pending_images: Arc<Mutex<Vec<PendingImage>>>,
+        viz_samples: Vec<InferenceBatch>,
     ) -> Self {
         step_counter.store(model.train_step(), Ordering::Relaxed);
         Self {
@@ -150,7 +156,7 @@ impl WrapnfoldLearnerModel {
             in_valid: Arc::new(AtomicBool::new(false)),
             log_dir,
             pending_images,
-            viz_samples_taken: Arc::new(AtomicUsize::new(0)),
+            viz_samples: Arc::new(viz_samples),
         }
     }
 }
@@ -222,7 +228,28 @@ impl InferenceStep for WrapnfoldLearnerModel {
     fn step(&self, batch: Self::Input) -> Self::Output {
         if !self.in_valid.swap(true, Ordering::Relaxed) {
             batch.target_angles.angles.device().memory_cleanup();
-            self.viz_samples_taken.store(0, Ordering::Relaxed);
+            let step = self.step_counter.load(Ordering::Relaxed);
+            for (idx, sample) in self.viz_samples.iter().enumerate() {
+                let sample_pred = self
+                    .model
+                    .run(
+                        &sample.aa_distr,
+                        self.inference_steps.max(1),
+                        1.0,
+                        self.valid_seed.wrapping_add(idx as u64),
+                    )
+                    .slice_length(sample.chain_length);
+                capture_validation_viz(
+                    &sample_pred,
+                    &sample.target_angles,
+                    &sample.aa_distr,
+                    idx,
+                    1,
+                    step,
+                    &self.log_dir,
+                    &self.pending_images,
+                );
+            }
         }
         let pred = self
             .model
@@ -233,22 +260,6 @@ impl InferenceStep for WrapnfoldLearnerModel {
                 self.valid_seed,
             )
             .slice_length(batch.chain_length);
-        let taken = self.viz_samples_taken.load(Ordering::Relaxed);
-        if taken < VIZ_SAMPLES_PER_EPOCH {
-            let take = (VIZ_SAMPLES_PER_EPOCH - taken).min(batch.batch_size);
-            self.viz_samples_taken
-                .store(taken + take, Ordering::Relaxed);
-            capture_validation_viz(
-                &pred,
-                &batch.target_angles,
-                &batch.aa_distr,
-                taken,
-                take,
-                self.step_counter.load(Ordering::Relaxed),
-                &self.log_dir,
-                &self.pending_images,
-            );
-        }
         let losses = compute_basic_loss(
             &pred,
             &batch.target_angles,
@@ -273,6 +284,27 @@ pub fn run_training(config: TrainConfig, device: Device) -> Result<()> {
     let step_counter = tb.step_counter();
     let pending_images = tb.pending_images();
 
+    let (train, valid) =
+        load_train_test_split(config.data_folder.clone(), ClusterLevel::CATH, 0.9, &mut rng)?;
+    let train_len = train.len();
+    let train_loader = train_batch_loader(
+        train,
+        config.seed,
+        config.batch_size,
+        config.chain_length,
+        config.cfg_dropout_prob,
+        device.clone(),
+    );
+    let valid_len = valid.len().min(config.max_valid_items);
+    let valid = PartialDataset::new(Arc::new(valid), 0, valid_len);
+    let viz_batcher = InferenceBatcher::new(config.chain_length);
+    let viz_samples: Vec<InferenceBatch> = (0..valid_len.min(VIZ_SAMPLES_PER_EPOCH))
+        .filter_map(|i| valid.get(i).ok())
+        .map(|item| viz_batcher.batch(vec![item], &device))
+        .collect();
+    let valid_loader =
+        inference_batch_loader(valid, config.batch_size, config.chain_length, device.clone());
+
     let model_device = if device.is_autodiff() {
         device.clone()
     } else {
@@ -287,6 +319,7 @@ pub fn run_training(config: TrainConfig, device: Device) -> Result<()> {
         step_counter,
         config.log_dir.clone(),
         pending_images,
+        viz_samples,
     );
     let optim = AdamWConfig::new()
         .with_grad_clipping(
@@ -294,22 +327,6 @@ pub fn run_training(config: TrainConfig, device: Device) -> Result<()> {
                 .then_some(GradientClippingConfig::Norm(config.grad_clip_norm)),
         )
         .init();
-
-    let (train, valid) =
-        load_train_test_split(config.data_folder.clone(), ClusterLevel::CATH, 0.9, &mut rng)?;
-    let train_len = train.len();
-    let train_loader = train_batch_loader(
-        train,
-        config.seed,
-        config.batch_size,
-        config.chain_length,
-        config.cfg_dropout_prob,
-        device.clone(),
-    );
-    let valid_len = valid.len().min(config.max_valid_items);
-    let valid = PartialDataset::new(Arc::new(valid), 0, valid_len);
-    let valid_loader =
-        inference_batch_loader(valid, config.batch_size, config.chain_length, device);
 
     // Burn's gradient accumulation sums gradients instead of averaging, so scale LR by 1/accum.
     let accum = config.grad_accumulation.max(1);
